@@ -38,7 +38,8 @@ priv fn draw_main(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
     v.key(.Char { ch: 'i' }, cmd, .Inspector)
     v.key(.Char { ch: 'p' }, cmd, .Find)
     v.key(.Char { ch: 'j' }, cmd, .Follow)
-    v.key(.Tab, cmd, .NextTab)
+    // Command Tab switches apps on macOS, so this one is Control everywhere.
+    v.key(.Tab, if std.os.macos() { ui.Mods { ctrl: true } } else { cmd }, .NextTab)
     v.key(.Enter, cmd, .Run { all: false })
     v.key(.Enter, ui.Mods { cmd: true, shift: true }, .Run { all: true })
     v.row("main", ui.Box { h: .Fill }) { mut v =>
@@ -176,7 +177,7 @@ priv fn draw_queries(mut v: ui.View<Msg>, p: Palette, page: Palette, a: App) {
                 icon_push(mut v, q, "delete", Icon.Trash, "Delete $name", q.faint, .AskDeleteQuery(i))
             }
         }
-        let note = if a.queries.len() == 0 { "Press Ctrl+S in a query to keep it here." } else if shown == 0 { "No query matches." } else { "" }
+        let note = if a.queries.len() == 0 { keys("Press Ctrl+S in a query to keep it here.") } else if shown == 0 { "No query matches." } else { "" }
         if note != "" { v.text_box("note", note, .Fill, .Fixed { pt: 40.0 }, ink(mut v, p.faint, 12.0)) }
     }
 }
@@ -241,11 +242,11 @@ priv fn draw_empty(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
         v.text_box("t", "Pick a table to see its rows", .Hug, .Hug, ink(mut v, p.text, 20.0, SANS_SEMIBOLD))
         push(mut v, p, "new", "New query", .Primary, false, .NewQuery)
         v.col("keys", ui.Box { w: .Fixed { pt: 250.0 }, gap: 9.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
-            let keys = [("Go to a table or query", "Ctrl P"), ("New query", "Ctrl T"), ("Run the statement", "Ctrl Enter"), ("Save changes", "Ctrl S"), ("Inspect a row", "Ctrl I")]
-            for i in 0..keys.len() {
+            let hints = [("Go to a table or query", "Ctrl P"), ("New query", "Ctrl T"), ("Run the statement", "Ctrl Enter"), ("Save changes", "Ctrl S"), ("Inspect a row", "Ctrl I")]
+            for i in 0..hints.len() {
                 v.row_ix(i, ui.Box {}) { mut v =>
-                    v.text_box("what", keys[i].0, .Fill, .Hug, ink(mut v, p.muted, 13.0))
-                    v.text_box("key", keys[i].1, .Hug, .Hug, ink(mut v, p.faint, 13.0))
+                    v.text_box("what", hints[i].0, .Fill, .Hug, ink(mut v, p.muted, 13.0))
+                    v.text_box("key", keys(hints[i].1), .Hug, .Hug, ink(mut v, p.faint, 13.0))
                 }
             }
         }
@@ -295,7 +296,7 @@ priv fn draw_query(mut v: ui.View<Msg>, p: Palette, a: App, t: Tab, w: f32, h: f
         else if t.error != "" { draw_error(mut v, p, t.error) }
         else if t.shown < t.sets.len() && t.sets[t.shown].has_rows { draw_grid(mut v, p, t, w, rest) }
         else {
-            let note = if !t.ran { "Ctrl+Enter runs the statement under the caret." }
+            let note = if !t.ran { keys("Ctrl+Enter runs the statement under the caret.") }
                 else if t.shown < t.sets.len() && t.sets[t.shown].affected > 0 { "Done. ${plural(t.sets[t.shown].affected.to_u64(), "row")} changed." }
                 else { "Done. No rows returned." }
             v.col("note", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text_box("t", note, .Hug, .Hug, ink(mut v, p.faint, 13.0)) }

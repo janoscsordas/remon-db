@@ -17,5 +17,6 @@ Package {
             libs: ["sqlite3", "pq"]
             ld_flags: ["-pthread"]
         }
+        macos: Link { frameworks: ["Security", "CoreFoundation"] }
     }
 }

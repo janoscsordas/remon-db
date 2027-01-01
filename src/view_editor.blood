@@ -11,6 +11,24 @@ priv struct Metrics { cw: f32, lines: u64, cols: u64 }
 
 priv fn edit(m: Metrics, move cmd: EditCmd) -> ui.Reply<Msg> { .Send(.Edit { cmd, lines: m.lines, cols: m.cols }) }
 
+/// Where a key moves the caret. Words take Option on macOS and Control elsewhere; Command on macOS
+/// goes to the ends of the line and of the text.
+pub fn move_for(key: ui.KeyIn, mods: ui.Mods, mac: bool) -> Option<Move> {
+    let word = if mac { mods.opt } else { mods.cmd }
+    let far = mac && mods.cmd
+    match key {
+        .Left => .Some(if far { .LineStart } else if word { .WordLeft } else { .Left })
+        .Right => .Some(if far { .LineEnd } else if word { .WordRight } else { .Right })
+        .Up => .Some(if far { .DocStart } else { .Up })
+        .Down => .Some(if far { .DocEnd } else { .Down })
+        .Home => .Some(if mods.cmd { .DocStart } else { .LineStart })
+        .End => .Some(if mods.cmd { .DocEnd } else { .LineEnd })
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        _ => .None
+    }
+}
+
 /// What an event on the editor means. `popup` is whether completions are showing.
 priv fn editor_reply(move ev: ui.InputEvent, m: Metrics, e_top: u64, e_left: u64, dragging: bool, popup: Option<u64>) -> ui.Reply<Msg> {
     let line = e_top + (std.num.max(ev.y - PAD, 0.0) / LINE_H).to_u64()
@@ -56,17 +74,9 @@ priv fn editor_reply(move ev: ui.InputEvent, m: Metrics, e_top: u64, e_left: u64
                 .Enter => if mods.cmd { .Pass } else { edit(m, .Newline) }
                 .Space => edit(m, .Type(" "))
                 .Tab => if mods.cmd || s { .Pass } else { edit(m, .Type("  ")) }
-                .Backspace => edit(m, .Delete(if mods.cmd { .WordLeft } else { .Left }))
-                .Delete => edit(m, .Delete(if mods.cmd { .WordRight } else { .Right }))
-                .Left => edit(m, .Go { to: if mods.cmd { .WordLeft } else { .Left }, select: s })
-                .Right => edit(m, .Go { to: if mods.cmd { .WordRight } else { .Right }, select: s })
-                .Up => edit(m, .Go { to: .Up, select: s })
-                .Down => edit(m, .Go { to: .Down, select: s })
-                .Home => edit(m, .Go { to: if mods.cmd { .DocStart } else { .LineStart }, select: s })
-                .End => edit(m, .Go { to: if mods.cmd { .DocEnd } else { .LineEnd }, select: s })
-                .PageUp => edit(m, .Go { to: .PageUp, select: s })
-                .PageDown => edit(m, .Go { to: .PageDown, select: s })
-                _ => .Pass
+                .Backspace => edit(m, .Delete(move_for(.Left, mods, std.os.macos()) ?? .Left))
+                .Delete => edit(m, .Delete(move_for(.Right, mods, std.os.macos()) ?? .Right))
+                _ => if move_for(key, mods, std.os.macos()) is .Some(to) { edit(m, .Go { to, select: s }) } else { .Pass }
             }
         }
         _ => .Pass

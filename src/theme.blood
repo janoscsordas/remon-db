@@ -83,13 +83,20 @@ pub fn mark_color(name: str) -> Option<ui.Color> {
     }
 }
 
-// Type. `load_fonts` fills these slots; a family that is not installed leaves the system's own.
-pub const SANS: u8 = 16
-pub const SANS_MEDIUM: u8 = 17
-pub const SANS_SEMIBOLD: u8 = 18
-pub const MONO: u8 = 19
+// Type. macOS has its own faces in the toolkit's first slots. Elsewhere `load_fonts` fills these; a
+// family that is not installed leaves the system's own.
+pub const SANS: u8 = if std.os.macos() { ui.FACE_REGULAR } else { 16 }
+pub const SANS_MEDIUM: u8 = if std.os.macos() { ui.FACE_MEDIUM } else { 17 }
+pub const SANS_SEMIBOLD: u8 = if std.os.macos() { ui.FACE_SEMIBOLD } else { 18 }
+pub const MONO: u8 = if std.os.macos() { ui.FACE_MONO } else { 19 }
+
+/// A shortcut as this system writes it, from its name on Linux.
+pub fn keys(name: str) -> str { keys_on(name, std.os.macos()) }
+
+pub fn keys_on(name: str, mac: bool) -> str { if mac { name.replace("Ctrl", "Cmd") } else { name.clone() } }
 
 pub fn load_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    if std.os.macos() { return }
     for w in 0..3 {
         let face = SANS + w.to_u8()
         if !sh.font(face, "Adwaita Sans", w.to_u8()) && !sh.font(face, "Inter", w.to_u8()) { let _ = sh.font(face, "sans-serif", w.to_u8()) }

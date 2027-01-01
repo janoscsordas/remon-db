@@ -19,7 +19,7 @@ jobs:
       - name: Tools
         run: |
           sw_vers; uname -m; clang --version | head -1
-          brew install --quiet libpq
+          brew install --quiet libpq postgresql@17
           curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
           echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
           mkdir "$RUNNER_TEMP/blood"
@@ -32,25 +32,26 @@ jobs:
       - name: Check
         run: blood --version && blood check
       - name: Test
-        run: blood test
-      - name: Build
+        run: dev/test-mac.sh
+      - name: Package
         run: |
-          mkdir -p build
-          blood build remon.main -o build/remon
-          file build/remon; otool -L build/remon
+          packaging/mac/build.sh
+          ls -la build; shasum -a 256 build/*.dmg
       - name: Pictures
         if: ${{ !cancelled() }}
         run: |
           mkdir -p shots; python3 dev/demo.py "$RUNNER_TEMP/shop.db"
           export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
           blood build remon.shots.main -o "$RUNNER_TEMP/shots"
-          for s in connect table query found; do "$RUNNER_TEMP/shots" "$RUNNER_TEMP/shop.db" "$s" --headless-render "shots/$s.png" --frames 6; done
+          for s in connect table query found saved; do "$RUNNER_TEMP/shots" "$RUNNER_TEMP/shop.db" "$s" --headless-render "shots/$s.png" --frames 6; done
           ls -la shots
+      - name: Use the packaged app
+        run: dev/try-mac.sh "$RUNNER_TEMP/shop.db" shots
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: mac-trial
+          name: remon-mac
           path: |
             shots
-            build/remon
+            build/*.dmg
           retention-days: 7

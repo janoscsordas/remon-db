@@ -45,6 +45,8 @@ priv fn grid_reply(move ev: ui.InputEvent, t: Tab, rows: u64, width: f32) -> ui.
             .End => send(rows, width, if mods.cmd { .Move { rows: 1_000_000_000, cols: 0 } } else { .Move { rows: 0, cols: 100_000 } })
             .Enter if !mods.cmd => send(rows, width, .Edit)
             .F { n } if n == 2 => send(rows, width, .Edit)
+            // Most Mac keyboards have no other delete key.
+            .Backspace if std.os.macos() => .Send(if mods.cmd { .DeleteRow } else { .CellNull })
             .Delete => .Send(if mods.cmd { .DeleteRow } else { .CellNull })
             .Char { ch } if mods.cmd && ch == 'c' => .Send(if mods.shift { .CopyRow } else { .CopyCell })
             _ => .Pass

@@ -57,3 +57,16 @@ test "random edits keep the caret on a character boundary" (seed: u64, mut rando
         assert e.anchor <= e.text.len() && e.text.is_char_boundary(e.anchor)
     }
 }
+
+test "moving by word and line follows the system" {
+    let cmd = ui.Mods { cmd: true }
+    let opt = ui.Mods { opt: true }
+    assert move_for(.Left, cmd, false) == .Some(.WordLeft)
+    assert move_for(.Left, cmd, true) == .Some(.LineStart)
+    assert move_for(.Right, opt, true) == .Some(.WordRight)
+    assert move_for(.Up, cmd, true) == .Some(.DocStart)
+    assert move_for(.Up, cmd, false) == .Some(.Up)
+    assert move_for(.Enter, cmd, true) is .None
+    assert keys_on("Ctrl+S", true) == "Cmd+S"
+    assert keys_on("Ctrl+S", false) == "Ctrl+S"
+}

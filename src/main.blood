@@ -5,7 +5,7 @@ pub fn main() -> u8 {
     provide { ui.WindowHost, Native, std.sys.Host } {
         let app = App {}
         app.start()
-        let sh = ui.Window.open(1240.0, 780.0, "remon", if app.store.light { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
+        let sh = ui.Window.open(1240.0, 780.0, "remon", if app.store.light { .Light } else { .Dark }, ui.SurfaceMode.Standard { tabbed: true })
         if !sh.is_open() {
             std.sys.Stdio.eprintln("remon: could not open a window")
             return 2

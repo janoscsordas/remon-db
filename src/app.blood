@@ -301,7 +301,7 @@ pub enum Msg {
 pub const ROW_H: f32 = 26.0
 pub const CELL_PT: f32 = 12.0
 /// The advance of the 12 pt monospaced cell font, close enough to size columns with.
-priv const CELL_ADVANCE: f32 = 7.25
+priv const CELL_ADVANCE: f32 = if std.os.macos() { 7.45 } else { 7.25 }
 
 pub fn App.tab_index(a: App, id: u64) -> Option<u64> {
     for i in 0..a.tabs.len() { if a.tabs[i].id == id { return .Some(i) } }

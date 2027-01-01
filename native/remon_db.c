@@ -24,6 +24,10 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#endif
 
 enum { KIND_SQLITE = 0, KIND_SQLITE_CREATE = 1, KIND_POSTGRES = 2, KIND_FORGET = 3, KIND_MASK = 15 };
 // Added to the kind. The keyring flags need an account.
@@ -369,6 +373,75 @@ static int64_t pg_run(Session *s, const char *sql, const Param *ps, uint32_t np,
 
 // ---- Passwords -------------------------------------------------------------------------------
 //
+#ifdef __APPLE__
+
+// The Keychain. These calls can wait for the person to allow them, so only a worker makes them.
+static CFMutableDictionaryRef keychain_item(const char *account) {
+    CFMutableDictionaryRef q = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFStringRef name = CFStringCreateWithCString(NULL, account, kCFStringEncodingUTF8);
+    if (q && name) {
+        CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
+        CFDictionarySetValue(q, kSecAttrService, CFSTR("remon-db"));
+        CFDictionarySetValue(q, kSecAttrAccount, name);
+    } else if (q) { CFRelease(q); q = NULL; }
+    if (name) CFRelease(name);
+    return q;
+}
+
+static void keychain_error(OSStatus rc, char *note, size_t cap) {
+    char why[200] = "unknown error";
+    CFStringRef text = SecCopyErrorMessageString(rc, NULL);
+    if (text) { CFStringGetCString(text, why, sizeof why, kCFStringEncodingUTF8); CFRelease(text); }
+    snprintf(note, cap, "The Keychain is not available: %s", why);
+}
+
+// The password kept for the account, or NULL with the reason in `note`.
+static char *keyring_find(const char *account, char *note, size_t cap) {
+    CFMutableDictionaryRef q = keychain_item(account);
+    if (!q) { keychain_error(errSecParam, note, cap); return NULL; }
+    CFDictionarySetValue(q, kSecReturnData, kCFBooleanTrue);
+    CFTypeRef got = NULL;
+    OSStatus rc = SecItemCopyMatching(q, &got);
+    CFRelease(q);
+    char *out = NULL;
+    if (rc == errSecSuccess && got) {
+        size_t n = (size_t)CFDataGetLength(got);
+        out = malloc(n + 1);
+        if (out) { memcpy(out, CFDataGetBytePtr(got), n); out[n] = 0; }
+    } else if (rc == errSecItemNotFound) snprintf(note, cap, "The system keyring has no password for this connection.");
+    else keychain_error(rc, note, cap);
+    if (got) CFRelease(got);
+    return out;
+}
+
+static void keyring_keep(const char *account, const char *password, char *note, size_t cap) {
+    CFMutableDictionaryRef q = keychain_item(account);
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
+    OSStatus rc = errSecParam;
+    if (q && data) {
+        const void *key = kSecValueData, *value = data;
+        CFDictionaryRef change = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        rc = change ? SecItemUpdate(q, change) : errSecAllocate;
+        if (change) CFRelease(change);
+        if (rc == errSecItemNotFound) {
+            CFDictionarySetValue(q, kSecValueData, data);
+            rc = SecItemAdd(q, NULL);
+        }
+    }
+    if (rc != errSecSuccess) keychain_error(rc, note, cap);
+    if (data) CFRelease(data);
+    if (q) CFRelease(q);
+}
+
+static void keyring_drop(const char *account, char *note, size_t cap) {
+    CFMutableDictionaryRef q = keychain_item(account);
+    OSStatus rc = q ? SecItemDelete(q) : errSecParam;
+    if (rc != errSecSuccess && rc != errSecItemNotFound) keychain_error(rc, note, cap);
+    if (q) CFRelease(q);
+}
+
+#else
+
 // The system keyring through libsecret, which is loaded on first use so that remon also starts
 // without it. These calls can wait for the person to unlock the keyring, so only a worker makes them.
 
@@ -438,6 +511,8 @@ static void keyring_drop(const char *account, char *note, size_t cap) {
     secret.clear(&remon_schema, NULL, &e, "account", account, NULL); // false only means there was none
     if (e) keyring_error(e, note, cap);
 }
+
+#endif
 
 // ---- Sessions --------------------------------------------------------------------------------
 
