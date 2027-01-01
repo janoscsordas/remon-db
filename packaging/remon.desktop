@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=remon
+GenericName=Database Client
+Comment=Browse, query and edit SQLite and PostgreSQL databases
+Exec=remon %f
+Icon=remon
+Terminal=false
+Categories=Development;Database;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;
+StartupWMClass=remon

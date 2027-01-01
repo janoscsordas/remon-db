@@ -2,7 +2,7 @@
 /// `ffi` compiles `native/remon_db.c`, which drives the system's libsqlite3 and libpq.
 Package {
     name: "remon"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "remon.main"
     deps: [
         Dep { name: "motion", source: .Blood },

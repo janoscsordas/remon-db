@@ -125,7 +125,7 @@ priv fn draw_sqlite(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
         }
         rule_h(mut v, p, "line")
         v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min(std.num.clamp(h - 486.0, 120.0, 330.0), std.num.max(a.form.entries.len(), 1).to_f32() * 28.0 + 4.0) } }) { mut v =>
-            if a.form.entries.len() == 0 { v.text_box("none", "No folders or databases here.", .Fill, .Fixed { pt: 32.0 }, v.style(ui.Style { color: .Some(p.faint), pad: ui.Insets.xy(12.0, 0.0) })) }
+            if a.form.entries.len() == 0 { v.row("none", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text_box("t", "No folders or databases here.", .Fill, .Hug, ink(mut v, p.faint, 12.5)) } }
             for i in 0..std.num.min(a.form.entries.len(), 300) {
                 let e = a.form.entries[i].clone()
                 let path = if a.form.dir == "/" { "/${e.name}" } else { "${a.form.dir}/${e.name}" }

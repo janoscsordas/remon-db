@@ -15,9 +15,26 @@ A desktop database client for SQLite and PostgreSQL, written in [Blood](https://
 - Write SQL with highlighting and completion from the schema. Run one statement, a selection or
   the whole script, and look through each result set. Running queries can be cancelled.
 - Export a table or a result to CSV or JSON.
-- Keep a history of queries and a list of connections. Passwords are never saved.
+- Mark a connection with a colour that runs across the window, and make it read only.
+- Ask before an `UPDATE` or `DELETE` without a `WHERE` runs.
+- Come back to the tabs and unsaved SQL you left, also after a crash. Queries are not run again.
+- Keep a history of queries and a list of connections. Passwords are kept only if you ask, and only
+  in the system keyring (GNOME Keyring, KWallet or another Secret Service).
 
 Tables without a primary key are read only on PostgreSQL. SQLite tables use their rowid instead.
+
+Read only is there to prevent accidents. SQLite files are opened so that they cannot be written. On
+PostgreSQL it is a setting of the session, which SQL can turn off again, so use a role without write
+access where it has to hold.
+
+Settings, history and open tabs are plain text in `~/.config/remon-db`, readable only by you.
+
+## Install
+
+Unpack `remon-VERSION-linux-x86_64.tar.gz` and run `./install.sh`. It installs for you alone, in
+`~/.local`, and names any library that is missing. `./install.sh --uninstall` removes it again.
+It runs on 64-bit Intel and AMD systems with glibc 2.36 or newer, such as Debian 12, and needs a
+Vulkan driver. remon is young, and so is Blood: treat it as a beta.
 
 ## Build and run
 
@@ -58,7 +75,8 @@ blood test
 REMON_TEST_PG="host=localhost user=postgres password=…" blood test src/catalog_tests.blood
 ```
 
-Without `REMON_TEST_PG` the PostgreSQL test passes without checking anything. `dev/shots.sh`
+Without these variables the PostgreSQL and keyring tests pass without checking anything.
+`dev/test-postgres.sh` runs everything with a throwaway server in Docker and a throwaway keyring. `dev/shots.sh`
 renders screens of the database that `dev/demo.py` makes to PNG files.
 
 ## Layout
@@ -72,3 +90,9 @@ renders screens of the database that `dev/demo.py` makes to PNG files.
 | `src/app.blood`, `src/update.blood` | The state and everything that changes it |
 | `src/view*.blood`, `src/theme.blood`, `src/icons.blood`, `src/slice.blood` | Drawing |
 | `src/store.blood` | Settings in `~/.config/remon-db/state.json` |
+| `src/workspace.blood` | Open tabs in `~/.config/remon-db/tabs.json` |
+| `packaging/` | `build.sh` makes the release in a Debian 12 container |
+
+## Licence
+
+MIT, see `LICENSE`. Releases contain wgpu-native and parts of Blood, whose licences come with them.
