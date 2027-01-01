@@ -17,7 +17,7 @@ pub fn draw_finder(mut v: ui.View<Msg>, p: Palette, a: App, f: Finder) {
         v.col("place", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: 84.0 } }) { mut v =>
             v.col("card", ui.Box { w: .Fixed { pt: FIND_W }, gap: 6.0, style: card }) { mut v =>
                 v.describe_dialog()
-                v.field("field", "Go to a table", f.text, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: field_style(mut v, p, false, f.text == "") }, { move s => .FindText(s) })
+                v.field("field", "Go to a table or saved query", f.text, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: field_style(mut v, p, false, f.text == "") }, { move s => .FindText(s) })
                 v.on_key(.Up, ui.Mods {}, .FindMove(-1))
                 v.on_key(.Down, ui.Mods {}, .FindMove(1))
                 // The keyboard stays in the field, where the other keys work.
@@ -31,8 +31,8 @@ pub fn draw_finder(mut v: ui.View<Msg>, p: Palette, a: App, f: Finder) {
                 v.key(.Char { ch: 'p' }, ui.Mods { cmd: true }, .Find)
                 if count > 0 { draw_matches(mut v, p, a, f, found, count) }
                 let note = if a.loading_schema && a.schema.len() == 0 { "Reading the schema…" }
-                    else if a.schema.len() == 0 { "No tables yet. Create one in a query tab." }
-                    else if count == 0 { "No table matches." }
+                    else if a.schema.len() == 0 && a.queries.len() == 0 { "No tables yet. Create one in a query tab." }
+                    else if count == 0 { "Nothing matches." }
                     else if found.len() > count { "${thousands(found.len() - count)} more. Type to narrow the list." }
                     else { "" }
                 if note != "" { v.row("note", ui.Box { pad: ui.Insets.xy(10.0, 6.0) }) { mut v => v.text("t", note, ink(mut v, p.muted, 12.0)) } }
@@ -41,7 +41,7 @@ pub fn draw_finder(mut v: ui.View<Msg>, p: Palette, a: App, f: Finder) {
     }
 }
 
-priv fn draw_matches(mut v: ui.View<Msg>, p: Palette, a: App, f: Finder, found: Vec<u64>, count: u64) {
+priv fn draw_matches(mut v: ui.View<Msg>, p: Palette, a: App, f: Finder, found: Vec<Hit>, count: u64) {
     let base = ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pad: ui.Insets.xy(10.0, 0.0) }
     let off = v.style(base)
     let lit = ui.Color.over_srgb(p.raised, p.accent, if p.light { 0.4 } else { 0.2 })
@@ -49,13 +49,15 @@ priv fn draw_matches(mut v: ui.View<Msg>, p: Palette, a: App, f: Finder, found: 
     let kind = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.aligned(12.0, SANS, .Right) })
     v.col("list", ui.Box {}) { mut v =>
         for k in f.top..std.num.min(f.top + FIND_ROWS, count) {
-            let i = found[k]
-            let view = a.schema[i].kind is .View
+            let (icon, name, what) = match found[k] {
+                .Table(i) => if a.schema[i].kind is .View { (Icon.View, a.schema[i].title(), "view") } else { (Icon.Table, a.schema[i].title(), "table") }
+                .Query(i) => (Icon.Query, a.queries[i].name.clone(), "query")
+            }
             v.row_ix(k - f.top, ui.Box { h: .Fixed { pt: FIND_ROW_H }, align: .Center, gap: 9.0, style: if k == f.picked { on } else { off } }) { mut v =>
-                v.on_click(.OpenTable(i))
-                symbol(mut v, "icon", if view { Icon.View } else { Icon.Table }, if k == f.picked { p.text } else { p.muted }, 12.0)
-                v.text_box("name", a.schema[i].title(), .Fill, .Hug, ink(mut v, p.text, 13.0))
-                v.text_box("kind", if view { "view" } else { "table" }, .Fixed { pt: 44.0 }, .Hug, kind)
+                v.on_click(match found[k] { .Table(i) => Msg.OpenTable(i), .Query(i) => Msg.OpenQuery(i) })
+                symbol(mut v, "icon", icon, if k == f.picked { p.text } else { p.muted }, 12.0)
+                v.text_box("name", name, .Fill, .Hug, ink(mut v, p.text, 13.0))
+                v.text_box("kind", what, .Fixed { pt: 44.0 }, .Hug, kind)
             }
         }
     }

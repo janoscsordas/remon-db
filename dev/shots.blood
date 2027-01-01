@@ -63,6 +63,15 @@ pub fn main() -> u8 {
         if name == "found" { go(mut a, .Find); go(mut a, .FindText("or")); go(mut a, .FindMove(1)) }
         if name == "links" { go(mut a, .OpenTable(table(a, "orders"))); grid(mut a, .Select { row: 2, col: 1 }) }
         if name == "landed" { go(mut a, .OpenTable(table(a, "orders"))); go(mut a, .FollowAt { row: 2, col: 1 }) }
+        if name == "saved" || name == "naming" || name == "deleting" || name == "findquery" {
+            for q in [("Best customers", "SELECT c.name, round(sum(o.total), 2) AS spent\nFROM customers c JOIN orders o ON o.customer_id = c.id\nGROUP BY c.id ORDER BY spent DESC;"), ("Late orders", "SELECT * FROM orders WHERE status = 'new';"), ("Stock below 10", "SELECT * FROM products WHERE stock < 10;")] {
+                go(mut a, .NewQuery); typed(mut a, q.1.clone()); go(mut a, .Apply); go(mut a, .QueryName(q.0.clone())); go(mut a, .KeepName); go(mut a, .CloseTab(a.active))
+            }
+            go(mut a, .Side(.Queries)); go(mut a, .OpenQuery(0)); go(mut a, .Run { all: true }); typed(mut a, "\n")
+            if name == "naming" { go(mut a, .NewQuery); typed(mut a, "SELECT 1"); go(mut a, .Apply); go(mut a, .QueryName("late orders")); go(mut a, .KeepName) }
+            if name == "deleting" { go(mut a, .AskDeleteQuery(1)) }
+            if name == "findquery" { go(mut a, .Find); go(mut a, .FindText("or")) }
+        }
         if name == "preview" { go(mut a, .OpenTable(table(a, "orders"))) }
         if name == "busy" { go(mut a, .NewQuery); typed(mut a, "select * from orders"); a.tabs[0].busy = true; a.polls = 65 }
         if name == "menu" { go(mut a, .OpenMenu(.FilterOp)) }

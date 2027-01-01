@@ -53,7 +53,7 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         }
         .Cancel => a.session.cancel()
         .Refresh => a.refresh(mut c)
-        .Side(s) => a.side = s
+        .Side(s) => { a.side = s; if s is .Queries { a.load_queries() } }
         .SideFilter(s) => a.side_filter = s.clone()
         .Expand(name) => {
             if a.expanded.contains(name) {
@@ -73,9 +73,10 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
             a.open_table(i, mut c)
         }
         .Find => {
-            if a.dialog is .Find(_) { a.close_finder(mut c) }
+            if a.dialog is .Find(_) { a.close_dialog(mut c) }
             else if a.connected && a.dialog == Dialog.None {
                 a.menu = .None
+                a.load_queries()
                 a.dialog = .Find(Finder {})
                 c.focus(find_field_id())
             }
@@ -84,14 +85,25 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         .FindMove(by) => a.move_finder(by, false)
         .FindScroll(by) => a.move_finder(by, true)
         .FindGo => if a.dialog.clone() is .Find(f) {
-            if a.found(f.text).get_cloned(f.picked) is .Some(i) {
+            if a.found(f.text).get_cloned(f.picked) is .Some(hit) {
                 a.dialog = .None
-                a.open_table(i, mut c)
+                match hit { .Table(i) => a.open_table(i, mut c), .Query(i) => a.open_query(i, mut c) }
             }
         }
         .OpenHistory(i) => {
             if a.store.history.get_cloned(i) is .Some(h) { a.new_query(h.sql, mut c) }
         }
+        .OpenQuery(i) => {
+            if a.dialog is .Find(_) { a.dialog = .None }
+            a.open_query(i, mut c)
+        }
+        .RenameQuery(i) => if a.queries.get_cloned(i) is .Some(q) {
+            a.dialog = .NameQuery { tab: 0, old: q.name.clone(), text: q.name, error: "" }
+            c.focus(name_field_id())
+        }
+        .AskDeleteQuery(i) => if a.queries.get_cloned(i) is .Some(q) { a.dialog = .DeleteQuery(q.name) }
+        .QueryName(s) => if a.dialog.clone() is .NameQuery { tab, old, .. } { a.dialog = .NameQuery { tab, old, text: s.clone(), error: "" } }
+        .KeepName => a.keep_name(mut c)
         .NewQuery => a.new_query("", mut c)
         .SelectTab(id) => {
             // A click on the tab that is already open keeps it.
@@ -103,7 +115,7 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         }
         .CloseTab(id) => {
             if a.tab_index(id) is .Some(i) {
-                if a.tabs[i].staged.is_dirty() { a.dialog = .CloseTab(id) } else { a.close_tab(id, mut c) }
+                if a.tabs[i].staged.is_dirty() || a.tabs[i].is_changed() { a.dialog = .CloseTab(id) } else { a.close_tab(id, mut c) }
             }
         }
         .Edit { cmd, lines, cols } => a.edit(cmd, lines, cols)
@@ -189,7 +201,7 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
                 } else { a.say(why, .Info, mut c) }
             }
         }
-        .Apply => a.apply(mut c)
+        .Apply => if a.active_index() is .Some(i) && a.tabs[i].kind is .Query { a.save_query(i, mut c) } else { a.apply(mut c) }
         .Discard => {
             if a.active_index() is .Some(i) {
                 a.tabs[i].staged = Staged {}
@@ -261,12 +273,13 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
                 .CloseTab(id) => a.close_tab(id, mut c)
                 .WideWrite { tab, base, sql, .. } => a.send(tab, base, sql, mut c)
                 .Disconnect => a.disconnect()
+                .DeleteQuery(name) => a.delete_query(name, mut c)
                 _ => ()
             }
             a.dialog = .None
         }
         .Dismiss => {
-            if a.dialog is .Find(_) { a.close_finder(mut c) }
+            if a.dialog is .Find(_) | .NameQuery { .. } { a.close_dialog(mut c) }
             else if a.dialog != Dialog.None { a.dialog = .None }
             else { a.menu = .None }
         }
@@ -364,6 +377,7 @@ priv fn App.finish(mut a: App, job: Job, reply: Reply, mut c: ui.Cmds<Msg>) need
             }
             a.connected = true
             a.restoring = true
+            a.load_queries()
             a.form.password = ""
             a.form.fields = a.current.clone()
             a.form.touched = false
@@ -535,6 +549,7 @@ priv fn App.disconnect(mut a: App) needs { Native, std.sys.Fs } {
     a.tabs = []
     a.schema = []
     a.words = []
+    a.queries = []
     a.expanded = []
     a.side_filter = ""
     a.side = .Tables
@@ -640,7 +655,10 @@ priv fn App.restore_tabs(mut a: App, mut c: ui.Cmds<Msg>) needs { Native, std.sy
             if t.kind == "query" {
                 let e = Editor.new(t.sql)
                 e.place(std.num.min(t.caret, t.sql.len()), false)
-                id = a.add_tab(Tab { id: 0, kind: .Query, title: t.title, editor: e })
+                let tab = Tab { id: 0, kind: .Query, title: t.title, editor: e }
+                // A query that was deleted in the meantime leaves its SQL behind.
+                for q in a.queries { if t.saved != "" && q.name == t.saved { tab.saved = q.name.clone(); tab.saved_sql = q.sql.clone() } }
+                id = a.add_tab(move tab)
             } else {
                 for rel in a.schema {
                     if rel.schema == t.schema && rel.name == t.name {
@@ -688,8 +706,86 @@ priv fn App.follow(mut a: App, row: u64, col: u64, mut c: ui.Cmds<Msg>) needs { 
     a.say("This cell does not refer to another row.", .Info, mut c)
 }
 
-/// Gives the keyboard back to what was open behind the search.
-priv fn App.close_finder(mut a: App, mut c: ui.Cmds<Msg>) {
+// ---- Saved queries ----
+
+priv fn App.load_queries(mut a: App) needs { std.sys.Fs } {
+    if a.config == "" { return }
+    if Queries.load(a.config) is .Some(q) { a.queries = q.of(a.current.kind, a.current.place()) }
+}
+
+priv fn App.named(a: App, name: str, sql: str) -> NamedQuery {
+    NamedQuery { kind: a.current.kind.clone(), place: a.current.place(), name: name.clone(), sql: sql.clone() }
+}
+
+/// Opens a saved query without running it, or goes to the tab it is open in.
+priv fn App.open_query(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native } {
+    let q = a.queries.get_cloned(i) ?? return
+    for t in a.tabs.clone() { if t.kind is .Query && t.saved == q.name { a.select_tab(t.id, mut c); return } }
+    let _ = a.add_tab(Tab { id: 0, kind: .Query, title: q.name.clone(), editor: Editor.new(q.sql), saved: q.name.clone(), saved_sql: q.sql })
+    c.focus(editor_id())
+}
+
+/// Saves the SQL of a query tab, asking for a name the first time.
+priv fn App.save_query(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    if a.dialog != Dialog.None { return }
+    let sql = a.tabs[i].editor.text.clone()
+    if a.tabs[i].saved == "" {
+        if sql.trim() == "" { a.say("There is no SQL to save yet.", .Info, mut c); return }
+        a.dialog = .NameQuery { tab: a.tabs[i].id, old: "", text: "", error: "" }
+        c.focus(name_field_id())
+        return
+    }
+    let name = a.tabs[i].saved.clone()
+    if keep_query(a.config, name, a.named(name, sql)) is .Done {
+        a.tabs[i].saved_sql = sql
+        a.load_queries()
+        a.say("Saved.", .Good, mut c)
+    } else { a.say("The query could not be saved in ${a.config}.", .Bad, mut c) }
+}
+
+/// Answers the question for a name.
+priv fn App.keep_name(mut a: App, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    let .NameQuery { tab, old, text, .. } = a.dialog.clone() else { return }
+    let name = text.trim().clone()
+    let sql = ""
+    if old == "" {
+        let i = a.tab_index(tab) ?? return
+        sql = a.tabs[i].editor.text.clone()
+    }
+    let gone = false
+    if old != "" {
+        // Another window may have changed or deleted it since the list was drawn.
+        a.load_queries()
+        gone = true
+        for q in a.queries { if q.name == old { sql = q.sql.clone(); gone = false } }
+    }
+    let error = if name == "" { "Give it a name." }
+        else if gone { "This query was deleted in another window." }
+        else { match keep_query(a.config, old, a.named(name, sql)) {
+            .Done => ""
+            .Taken => "There is already a query with this name."
+            .Failed => "It could not be saved in ${a.config}."
+        } }
+    if error != "" { a.dialog = .NameQuery { tab, old, text, error }; return }
+    for k in 0..a.tabs.len() {
+        if (old == "" && a.tabs[k].id == tab) || (old != "" && a.tabs[k].saved == old) {
+            a.tabs[k].saved = name.clone()
+            a.tabs[k].title = name.clone()
+            a.tabs[k].saved_sql = sql.clone()
+        }
+    }
+    a.load_queries()
+    a.close_dialog(mut c)
+}
+
+priv fn App.delete_query(mut a: App, name: str, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    if !(drop_query(a.config, a.named(name, "")) is .Done) { a.say("The query could not be deleted.", .Bad, mut c); return }
+    for k in 0..a.tabs.len() { if a.tabs[k].saved == name { a.tabs[k].saved = ""; a.tabs[k].saved_sql = "" } }
+    a.load_queries()
+}
+
+/// Gives the keyboard back to what was open behind a dialog.
+priv fn App.close_dialog(mut a: App, mut c: ui.Cmds<Msg>) {
     a.dialog = .None
     if a.active_index() is .Some(i) {
         c.focus(if a.tabs[i].kind is .Query { editor_id() } else if a.tabs[i].grid.editing is .Some(_) { cell_field_id() } else { grid_id() })

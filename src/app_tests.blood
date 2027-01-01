@@ -703,3 +703,118 @@ test "numbers are found in SQLite columns without a type" {
         r.held.a.session.close()
     }
 }
+
+fn dialog_button(k: str) -> ui.Id { root().child("dialog").child("card").child("go").child(k) }
+
+test "a query is saved with Ctrl+S, found again, renamed and deleted" {
+    provide { Native, std.sys.Host } {
+        let dir = scratch("queries")
+        let r = at_dir(dir)
+        deliver(mut r, .PickFile("$dir/shop.db"))
+        key(mut r, .Char { ch: 't' }, CTRL)
+        // Nothing to save, and nothing to ask.
+        key(mut r, .Char { ch: 's' }, CTRL)
+        assert r.held.a.dialog == Dialog.None
+        words(mut r, "DELETE FROM item")
+        assert !now(r).is_changed()
+        key(mut r, .Char { ch: 's' }, CTRL)
+        key(mut r, .Enter, ui.Mods {})
+        assert r.held.a.dialog is .NameQuery { .. }
+        words(mut r, "Empty the shop")
+        key(mut r, .Enter, ui.Mods {})
+        assert r.held.a.dialog == Dialog.None
+        assert now(r).title == "Empty the shop"
+        // The keyboard is back in the SQL.
+        words(mut r, " WHERE id = 1")
+        assert now(r).editor.text == "DELETE FROM item WHERE id = 1"
+        assert now(r).is_changed()
+        key(mut r, .Char { ch: 'w' }, CTRL)
+        assert r.held.a.dialog is .CloseTab(_)
+        key(mut r, .Escape, ui.Mods {})
+        deliver(mut r, .Apply)
+        assert !now(r).is_changed()
+        let before = r.held.a.tabs.len()
+        deliver(mut r, .CloseTab(r.held.a.active))
+        assert r.held.a.tabs.len() == before - 1
+
+        // From Ctrl+P. It is not run, and a second time goes to the same tab.
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        words(mut r, "empty")
+        key(mut r, .Enter, ui.Mods {})
+        assert now(r).editor.text == "DELETE FROM item WHERE id = 1"
+        assert !now(r).ran
+        let id = r.held.a.active
+        deliver(mut r, .Side(.Queries))
+        let list = side().child("list")
+        click_on(mut r, list.index(0).child("name"))
+        assert r.held.a.active == id
+
+        // A second query cannot take the name.
+        deliver(mut r, .NewQuery)
+        words(mut r, "SELECT 1")
+        key(mut r, .Char { ch: 's' }, CTRL)
+        words(mut r, "empty the SHOP")
+        key(mut r, .Enter, ui.Mods {})
+        assert r.held.a.dialog is .NameQuery { error, .. } && error != ""
+        words(mut r, " 2")
+        click_on(mut r, dialog_button("yes"))
+        assert r.held.a.queries.len() == 2
+        assert r.held.a.queries[0].sql == "DELETE FROM item WHERE id = 1"
+
+        // Renaming renames the tab too, and leaves the SQL alone.
+        deliver(mut r, .RenameQuery(0))
+        key(mut r, .Char { ch: 'a' }, CTRL)
+        words(mut r, "Clear out")
+        key(mut r, .Enter, ui.Mods {})
+        assert r.held.a.queries[0].sql == "DELETE FROM item WHERE id = 1"
+        let .Some(i) = r.held.a.tab_index(id) else { assert false; return }
+        assert r.held.a.queries[0].name == "Clear out"
+        assert r.held.a.tabs[i].title == "Clear out"
+        assert !r.held.a.tabs[i].is_changed()
+
+        // Deleting asks, and keeps the SQL that is open.
+        deliver(mut r, .AskDeleteQuery(0))
+        key(mut r, .Escape, ui.Mods {})
+        assert r.held.a.queries.len() == 2
+        deliver(mut r, .AskDeleteQuery(0))
+        click_on(mut r, dialog_button("yes"))
+        assert r.held.a.queries.len() == 1
+        assert r.held.a.tabs[i].saved == ""
+        assert r.held.a.tabs[i].editor.text == "DELETE FROM item WHERE id = 1"
+        r.held.a.session.close()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a restored tab still belongs to its saved query" {
+    provide { Native, std.sys.Host } {
+        let dir = scratch("belongs")
+        let r = at_dir(dir)
+        deliver(mut r, .PickFile("$dir/shop.db"))
+        typed(mut r, "SELECT 1")
+        deliver(mut r, .Apply)
+        deliver(mut r, .QueryName("One"))
+        deliver(mut r, .KeepName)
+        deliver(mut r, .Edit { cmd: .Type(" + 1"), lines: 10, cols: 80 })
+        deliver(mut r, .SaveTabs)
+        r.held.a.session.close()
+
+        let again = at_dir(dir)
+        deliver(mut again, .PickFile("$dir/shop.db"))
+        assert now(again).saved == "One"
+        assert now(again).is_changed()
+        // Another window deletes it while its new name is being typed.
+        deliver(mut again, .RenameQuery(0))
+        assert drop_query(dir, again.held.a.queries[0]) is .Done
+        deliver(mut again, .QueryName("Two"))
+        deliver(mut again, .KeepName)
+        assert again.held.a.dialog is .NameQuery { error, .. } && error != ""
+        deliver(mut again, .Dismiss)
+        // Saving puts it back.
+        deliver(mut again, .Apply)
+        assert again.held.a.queries.len() == 1
+        assert again.held.a.queries[0].sql == "SELECT 1 + 1"
+        again.held.a.session.close()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

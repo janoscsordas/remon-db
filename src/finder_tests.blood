@@ -12,7 +12,7 @@ fn rels(names: Vec<str>) -> Vec<Relation> {
 fn found(names: Vec<str>, text: str) -> Vec<str> {
     let all = rels(names)
     let out: Vec<str> = []
-    for i in find_tables(all, [], text) { out.push(all[i].title()) }
+    for h in find(all, [], [], text) { if h is .Table(i) { out.push(all[i].title()) } }
     out
 }
 
@@ -41,8 +41,14 @@ test "a schema and a dot narrow the list" {
 
 test "without text the open tables lead" {
     let all = rels(["a", "b", "c"])
-    assert find_tables(all, [all[2].sql_name()], " ") == [2, 0, 1]
-    assert find_tables([], [], "") == []
+    assert find(all, ["q"], [all[2].sql_name()], " ") == [.Table(2), .Table(0), .Table(1), .Query(0)]
+    assert find([], [], [], "") == []
+}
+
+test "saved queries are found among the tables" {
+    let all = rels(["orders", "late_shipments"])
+    assert find(all, ["Late orders", "Orders"], [], "orders") == [.Table(0), .Query(1), .Query(0)]
+    assert find(all, ["Late orders"], [], "late") == [.Query(0), .Table(1)]
 }
 
 test "the selection stays inside the list and in view" {

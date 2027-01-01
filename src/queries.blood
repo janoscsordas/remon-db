@@ -1,0 +1,77 @@
+/// Queries that were given a name, kept per database in `queries.json`.
+namespace remon
+
+@derive(Eq, Show, std.Json)
+pub struct NamedQuery {
+    pub kind: str
+    /// `Saved.place` of the database.
+    pub place: str
+    pub name: str
+    pub sql: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Queries { pub all: Vec<NamedQuery> = [] }
+
+@derive(Copy, Eq, Show)
+pub enum Kept {
+    Done
+    /// Another query of the database has the name.
+    Taken
+    Failed
+}
+
+/// Like `Store.load`: `.None` must not be overwritten.
+pub fn Queries.load(dir: str) -> Option<Queries> needs { std.sys.Fs } {
+    let path = "$dir/queries.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return .Some(Queries {}) }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    try { .Some(std.json.decode<Queries>(text)?) } catch {
+        _ => try { std.sys.Fs.rename(path, "$path.damaged")?; .Some(Queries {}) } catch { _ => .None }
+    }
+}
+
+priv fn Queries.save(q: Queries, dir: str) -> Kept needs { Native, std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        write_private("$dir/queries.json", std.json.encode<Queries>(q))
+    } catch { _ => false }
+    if ok { .Done } else { .Failed }
+}
+
+priv fn NamedQuery.beside(q: NamedQuery, other: NamedQuery) -> bool { q.kind == other.kind && q.place == other.place }
+
+priv fn same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// The queries of one database by name.
+pub fn Queries.of(q: Queries, kind: str, place: str) -> Vec<NamedQuery> {
+    let names: Vec<(str, u64)> = []
+    for i in 0..q.all.len() { if q.all[i].kind == kind && q.all[i].place == place { names.push((std.text.lower(q.all[i].name).clone(), i)) } }
+    names.sort()
+    let out: Vec<NamedQuery> = []
+    for n in names { out.push(q.all[n.1].clone()) }
+    out
+}
+
+/// Writes `q` in the place of the query called `old`, or as a new one when `old` is "". The file
+/// is read again first, because another window may have changed it.
+pub fn keep_query(dir: str, old: str, q: NamedQuery) -> Kept needs { Native, std.sys.Fs } {
+    if dir == "" { return .Failed }
+    let all = Queries.load(dir) ?? return .Failed
+    let at: Option<u64> = .None
+    for i in 0..all.all.len() {
+        if !all.all[i].beside(q) { continue }
+        if old != "" && all.all[i].name == old { at = .Some(i) }
+        else if same_name(all.all[i].name, q.name) { return .Taken }
+    }
+    if at is .Some(i) { all.all[i] = q.clone() } else { all.all.push(q.clone()) }
+    all.save(dir)
+}
+
+pub fn drop_query(dir: str, q: NamedQuery) -> Kept needs { Native, std.sys.Fs } {
+    if dir == "" { return .Failed }
+    let all = Queries.load(dir) ?? return .Failed
+    let left = Queries {}
+    for x in all.all { if !(x.beside(q) && x.name == q.name) { left.all.push(x.clone()) } }
+    left.save(dir)
+}

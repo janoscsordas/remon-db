@@ -82,13 +82,18 @@ priv fn draw_side(mut v: ui.View<Msg>, p: Palette, page: Palette, a: App) {
         }
         v.row("which", ui.Box { gap: 4.0, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 10.0 } }) { mut v =>
             segment(mut v, p, "tables", "Tables", a.side is .Tables, .Side(.Tables))
+            segment(mut v, p, "queries", "Queries", a.side is .Queries, .Side(.Queries))
             segment(mut v, p, "history", "History", a.side is .History, .Side(.History))
         }
         v.col("find", ui.Box { pad: ui.Insets { left: 12.0, right: 12.0, bottom: 10.0 } }) { mut v =>
-            v.field("filter", if a.side is .Tables { "Find a table" } else { "Search history" }, a.side_filter,
+            v.field("filter", match a.side { .Tables => "Find a table", .Queries => "Find a query", .History => "Search history" }, a.side_filter,
                 ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: field_style(mut v, p, false, a.side_filter == "") }, { move s => .SideFilter(s) })
         }
-        if a.side is .Tables { draw_relations(mut v, p, page, a) } else { draw_history(mut v, p, a) }
+        match a.side {
+            .Tables => draw_relations(mut v, p, page, a)
+            .Queries => draw_queries(mut v, p, page, a)
+            .History => draw_history(mut v, p, a)
+        }
         v.row("foot", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 4.0, right: 10.0 } }) { mut v =>
             push(mut v, p, "leave", "Disconnect", .Quiet, false, .Disconnect)
             v.space()
@@ -149,6 +154,33 @@ priv fn draw_relations(mut v: ui.View<Msg>, p: Palette, page: Palette, a: App) {
     }
 }
 
+priv fn draw_queries(mut v: ui.View<Msg>, p: Palette, page: Palette, a: App) {
+    let row = ui.Style { radii: .Some(ui.CornerRadii { tl: 7.0, tr: 0.0, br: 0.0, bl: 7.0 }), bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pad: ui.Insets { left: 10.0, right: 6.0 } }
+    let off = v.style(row)
+    let on = v.style(ui.Style { bg: .Some(page.bg), hover_bg: .Some(page.bg), ..row })
+    let want = std.text.lower(a.side_filter.trim()).clone()
+    let open: str = if a.active_index() is .Some(i) { a.tabs[i].saved.clone() } else { "" }
+    v.scroll("list", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 12.0, bottom: 8.0 } }) { mut v =>
+        let shown: u64 = 0
+        for i in 0..a.queries.len() {
+            let name = a.queries[i].name.clone()
+            if want != "" && !std.text.lower(name).contains(want) { continue }
+            shown += 1
+            let here = name == open
+            let q = if here { page } else { p }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 7.0, style: if here { on } else { off } }) { mut v =>
+                v.on_click(.OpenQuery(i))
+                symbol(mut v, "icon", Icon.Query, if here { q.accent_ink } else { q.muted }, 12.0)
+                v.text_box("name", name, .Fill, .Hug, ink(mut v, q.text, 13.0, if here { SANS_SEMIBOLD } else { SANS }))
+                icon_push(mut v, q, "rename", Icon.Pencil, "Rename $name", q.faint, .RenameQuery(i))
+                icon_push(mut v, q, "delete", Icon.Trash, "Delete $name", q.faint, .AskDeleteQuery(i))
+            }
+        }
+        let note = if a.queries.len() == 0 { "Press Ctrl+S in a query to keep it here." } else if shown == 0 { "No query matches." } else { "" }
+        if note != "" { v.text_box("note", note, .Fill, .Fixed { pt: 40.0 }, ink(mut v, p.faint, 12.0)) }
+    }
+}
+
 priv fn draw_history(mut v: ui.View<Msg>, p: Palette, a: App) {
     let row = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pad: ui.Insets.xy(8.0, 5.0) })
     let want = lower(a.side_filter.trim().clone())
@@ -188,7 +220,7 @@ priv fn draw_tabs(mut v: ui.View<Msg>, p: Palette, a: App) {
                 v.row("in", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 13.0, right: 7.0 } }) { mut v =>
                     symbol(mut v, "icon", if t.kind is .Query { Icon.Query } else if t.rel.kind is .View { Icon.View } else { Icon.Table }, if on { p.accent_ink } else { p.faint }, 12.0)
                     v.text_box("t", if t.title.len() > 34 { "${char_slice(t.title, 0, 30)}…" } else { t.title }, .Hug, .Hug, ink(mut v, if !is_kept(t) { p.faint } else if on { p.text } else { p.muted }, 13.0, if on && is_kept(t) { SANS_MEDIUM } else { SANS }))
-                    if t.staged.is_dirty() {
+                    if t.staged.is_dirty() || t.is_changed() {
                         v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(p.accent), border_w: if p.light { 1.0 } else { 0.0 }, border: .Some(p.on_accent), radius: 3.5 }) })
                     }
                     icon_push(mut v, p, "x", Icon.Close, "Close ${t.title}", p.faint, .CloseTab(t.id))
@@ -209,7 +241,7 @@ priv fn draw_empty(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
         v.text_box("t", "Pick a table to see its rows", .Hug, .Hug, ink(mut v, p.text, 20.0, SANS_SEMIBOLD))
         push(mut v, p, "new", "New query", .Primary, false, .NewQuery)
         v.col("keys", ui.Box { w: .Fixed { pt: 250.0 }, gap: 9.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
-            let keys = [("Go to a table", "Ctrl P"), ("New query", "Ctrl T"), ("Run the statement", "Ctrl Enter"), ("Save changes", "Ctrl S"), ("Inspect a row", "Ctrl I")]
+            let keys = [("Go to a table or query", "Ctrl P"), ("New query", "Ctrl T"), ("Run the statement", "Ctrl Enter"), ("Save changes", "Ctrl S"), ("Inspect a row", "Ctrl I")]
             for i in 0..keys.len() {
                 v.row_ix(i, ui.Box {}) { mut v =>
                     v.text_box("what", keys[i].0, .Fill, .Hug, ink(mut v, p.muted, 13.0))
@@ -243,6 +275,7 @@ priv fn draw_query(mut v: ui.View<Msg>, p: Palette, a: App, t: Tab, w: f32, h: f
             push(mut v, p, "run", if t.editor.selected() != "" { "Run selection" } else { "Run" }, .Primary, false, .Run { all: false })
             push(mut v, p, "all", "Run all", .Plain, false, .Run { all: true })
         }
+        push(mut v, p, "save", "Save", .Quiet, t.saved != "" && !t.is_changed(), .Apply)
         if t.sets.len() > 1 {
             for k in 0..std.num.min(t.sets.len(), 8) {
                 let st = v.style(ui.Style {
@@ -538,7 +571,7 @@ priv fn draw_dialog(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
         v.col("card", ui.Box { w: .Fixed { pt: wide }, gap: 14.0, style: card }) { mut v =>
             v.describe_dialog()
             match a.dialog.clone() {
-                .CloseTab(_) => draw_question(mut v, p, "Close without saving?", "This tab has changes that are not saved. Closing it discards them.", "Discard and close")
+                .CloseTab(id) => draw_question(mut v, p, "Close without saving?", if a.tab_index(id) is .Some(i) && a.tabs[i].kind is .Query { "This query has changes that are not saved. Closing the tab discards them." } else { "This tab has changes that are not saved. Closing it discards them." }, "Discard and close")
                 .Disconnect => draw_question(mut v, p, "Disconnect?", "Changes that are not saved are lost, and an open transaction is rolled back.", "Disconnect")
                 .WideWrite { writes, .. } => {
                     v.text("t", "Run without a WHERE?", ink(mut v, p.text, 15.0, SANS_SEMIBOLD))
@@ -551,6 +584,18 @@ priv fn draw_dialog(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
                         v.space()
                         push(mut v, p, "no", "Cancel", .Quiet, false, .Dismiss)
                         push(mut v, p, "yes", "Run anyway", .Danger, false, .Confirm)
+                    }
+                }
+                .DeleteQuery(name) => draw_question(mut v, p, "Delete ${char_slice(name, 0, 60)}?", "The saved query is gone for good. A tab that has it open keeps its SQL.", "Delete")
+                .NameQuery { old, text, error, .. } => {
+                    v.text("t", if old == "" { "Save query" } else { "Rename query" }, ink(mut v, p.text, 15.0, SANS_SEMIBOLD))
+                    v.field("name", "Name", text, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: field_style(mut v, p, false, text == "") }, { move s => .QueryName(s) })
+                    v.on_key(.Enter, ui.Mods {}, .KeepName)
+                    if error != "" { v.text("error", error, ink(mut v, p.bad, 12.5)) }
+                    v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+                        v.space()
+                        push(mut v, p, "no", "Cancel", .Quiet, false, .Dismiss)
+                        push(mut v, p, "yes", if old == "" { "Save" } else { "Rename" }, .Primary, false, .KeepName)
                     }
                 }
                 .Export { format, path } => {

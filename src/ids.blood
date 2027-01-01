@@ -7,4 +7,5 @@ pub fn grid_id() -> ui.Id { page_id().child("results").child("grid") }
 pub fn cell_field_id() -> ui.Id { grid_id().child("rows").child("edit").child("field") }
 pub fn editor_id() -> ui.Id { page_id().child("sql").child("text") }
 pub fn find_field_id() -> ui.Id { ui.key("root").child("finder").child("place").child("card").child("field") }
+pub fn name_field_id() -> ui.Id { ui.key("root").child("dialog").child("card").child("name") }
 pub fn cell_editor_id() -> ui.Id { ui.key("root").child("dialog").child("card").child("text") }

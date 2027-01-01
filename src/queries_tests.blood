@@ -1,0 +1,36 @@
+namespace remon
+
+fn note(place: str, name: str, sql: str) -> NamedQuery { NamedQuery { kind: "sqlite", place: place.clone(), name: name.clone(), sql: sql.clone() } }
+
+fn names(dir: str, place: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if Queries.load(dir) is .Some(q) { for x in q.of("sqlite", place) { out.push(x.name.clone()) } }
+    out
+}
+
+test "named queries are kept per database and never replaced by another" {
+    provide { Native, std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/remon-queries-${std.sys.Clock.now()}"
+        assert names(dir, "/a.db") == []
+        assert keep_query(dir, "", note("/a.db", "late", "1")) is .Done
+        assert keep_query(dir, "", note("/a.db", "Best", "2")) is .Done
+        assert keep_query(dir, "", note("/b.db", "late", "3")) is .Done
+        assert names(dir, "/a.db") == ["Best", "late"]
+        assert keep_query(dir, "", note("/a.db", "LATE", "4")) is .Taken
+        assert keep_query(dir, "Best", note("/a.db", "late", "4")) is .Taken
+        // Changing the SQL, or only the case of the name, is not a clash with itself.
+        assert keep_query(dir, "late", note("/a.db", "Late", "5")) is .Done
+        let .Some(q) = Queries.load(dir) else { assert false; return }
+        assert q.of("sqlite", "/a.db")[1] == note("/a.db", "Late", "5")
+        assert q.of("sqlite", "/b.db")[0].sql == "3"
+        assert drop_query(dir, note("/a.db", "Late", "")) is .Done
+        assert names(dir, "/a.db") == ["Best"]
+        assert names(dir, "/b.db") == ["late"]
+        assert keep_query("", "", note("/a.db", "x", "")) is .Failed
+        // A damaged file is set aside, not overwritten.
+        std.sys.write_text("$dir/queries.json", "{oops")?
+        assert keep_query(dir, "", note("/a.db", "new", "1")) is .Done
+        assert std.sys.Fs.read_text("$dir/queries.json.damaged")? == "{oops"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

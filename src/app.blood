@@ -8,7 +8,7 @@ pub enum TabKind { Query, Data }
 pub enum DataView { Rows, Structure }
 
 @derive(Copy, Eq, Show)
-pub enum Side { Tables, History }
+pub enum Side { Tables, Queries, History }
 
 @derive(Copy, Eq, Show)
 pub enum Menu { None, FilterColumn, FilterOp, Export }
@@ -47,6 +47,9 @@ pub struct Tab {
     pub editor: Editor = Editor {}
     pub completion: Option<Completion> = .None
     pub ran: bool = false
+    /// The name of the saved query this is, or "", and its SQL as it was saved.
+    pub saved: str = ""
+    pub saved_sql: str = ""
 
     // Data tabs
     /// Someone worked in this tab, so opening another table must not replace it.
@@ -96,7 +99,10 @@ pub enum Dialog {
     Cell
     /// SQL that changes every row of a table, held until someone agrees.
     WideWrite { tab: u64, base: u64, sql: str, writes: Vec<WideWrite> }
-    /// Going to a table by name.
+    /// Naming the query of a tab, or giving the one called `old` another name.
+    NameQuery { tab: u64, old: str, text: str, error: str }
+    DeleteQuery(str)
+    /// Going to a table or a saved query by name.
     Find(Finder)
 }
 
@@ -133,6 +139,8 @@ pub struct App {
     pub schema: Vec<Relation> = []
     pub loading_schema: bool = false
     pub words: Vec<str> = []
+    /// The saved queries of this database, by name.
+    pub queries: Vec<NamedQuery> = []
 
     pub job: Option<Job> = .None
     pub queue: Vec<Queued> = []
@@ -225,6 +233,12 @@ pub enum Msg {
     /// Opens the selected match.
     FindGo
     OpenHistory(u64)
+    /// These count in `App.queries`.
+    OpenQuery(u64)
+    RenameQuery(u64)
+    AskDeleteQuery(u64)
+    QueryName(str)
+    KeepName
     NewQuery
     SelectTab(u64)
     CloseTab(u64)
@@ -255,6 +269,7 @@ pub enum Msg {
     /// `rows` is how many fit in the grid, to scroll the new one into view.
     AddRow { rows: u64 }
     DeleteRow
+    /// Saves the changed rows of a table tab, or the query of a query tab.
     Apply
     Discard
 
@@ -293,14 +308,19 @@ pub fn App.tab_index(a: App, id: u64) -> Option<u64> {
     .None
 }
 
-/// The tables that match `text`, as places in the schema, best first.
-pub fn App.found(a: App, text: str) -> Vec<u64> {
+/// The tables and saved queries that match `text`, best first.
+pub fn App.found(a: App, text: str) -> Vec<Hit> {
     let open: Vec<str> = []
     for t in a.tabs { if t.kind is .Data { open.push(t.rel.sql_name()) } }
-    find_tables(a.schema, open, text)
+    let names: Vec<str> = []
+    for q in a.queries { names.push(q.name.clone()) }
+    find(a.schema, names, open, text)
 }
 
 pub fn App.active_index(a: App) -> Option<u64> { a.tab_index(a.active) }
+
+/// Whether a saved query was changed since.
+pub fn Tab.is_changed(t: Tab) -> bool { t.saved != "" && t.editor.text != t.saved_sql }
 
 pub fn Tab.rows(t: Tab) -> u64 {
     if t.shown >= t.sets.len() { return 0 }

@@ -8,6 +8,8 @@ pub struct SavedTab {
     pub title: str = ""
     pub sql: str = ""
     pub caret: u64 = 0
+    /// The saved query it belongs to, or "".
+    pub saved: str = ""
     pub schema: str = ""
     pub name: str = ""
 }
@@ -52,7 +54,7 @@ pub fn App.workspace(a: App) -> Workspace {
     for i in 0..a.tabs.len() {
         if a.tabs[i].id == a.active { w.active = i }
         w.tabs.push(if a.tabs[i].kind is .Query {
-            SavedTab { kind: "query", title: a.tabs[i].title.clone(), sql: a.tabs[i].editor.text.clone(), caret: a.tabs[i].editor.caret }
+            SavedTab { kind: "query", title: a.tabs[i].title.clone(), sql: a.tabs[i].editor.text.clone(), caret: a.tabs[i].editor.caret, saved: a.tabs[i].saved.clone() }
         } else {
             SavedTab { kind: "table", title: a.tabs[i].title.clone(), schema: a.tabs[i].rel.schema.clone(), name: a.tabs[i].rel.name.clone() }
         })

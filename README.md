@@ -17,6 +17,7 @@ A desktop database client for SQLite and PostgreSQL, written in [Blood](https://
 - Export a table or a result to CSV or JSON.
 - Mark a connection with a colour that runs across the window, and make it read only.
 - Ask before an `UPDATE` or `DELETE` without a `WHERE` runs.
+- Give queries a name and find them again in the sidebar or with Ctrl+P, per database.
 - Come back to the tabs and unsaved SQL you left, also after a crash. Queries are not run again.
 - Keep a history of queries and a list of connections. Passwords are kept only if you ask, and only
   in the system keyring (GNOME Keyring, KWallet or another Secret Service).
@@ -27,7 +28,7 @@ Read only is there to prevent accidents. SQLite files are opened so that they ca
 PostgreSQL it is a setting of the session, which SQL can turn off again, so use a role without write
 access where it has to hold.
 
-Settings, history and open tabs are plain text in `~/.config/remon-db`, readable only by you.
+Settings, history, saved queries and open tabs are plain text in `~/.config/remon-db`, readable only by you.
 
 ## Install
 
@@ -57,12 +58,12 @@ build/remon postgres://me@host/shop  # PostgreSQL
 | --- | --- |
 | Ctrl+Enter | Run the selection, or the statement under the caret |
 | Ctrl+Shift+Enter | Run everything |
-| Ctrl+P | Go to a table by typing part of its name |
+| Ctrl+P | Go to a table or saved query by typing part of its name |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | New query, close tab, next tab |
 | Enter or F2 | Edit the selected cell |
 | Delete, Ctrl+Delete | Set the cell to NULL, delete the row |
 | Ctrl+J, or the arrow in a cell | Go to the row a foreign key refers to |
-| Ctrl+S | Save staged changes |
+| Ctrl+S | Save staged changes, or the query in a query tab |
 | Ctrl+C, Ctrl+Shift+C | Copy the cell, copy the row as JSON |
 | Ctrl+I | Show or hide the row inspector |
 | Ctrl+R or F5 | Refresh |

@@ -1,4 +1,4 @@
-/// Going to a table by typing part of its name.
+/// Going to a table or a saved query by typing part of its name.
 namespace remon
 
 /// The most matches that are listed.
@@ -14,6 +14,10 @@ pub struct Finder {
     pub top: u64 = 0
 }
 
+/// Something that was found, as its place in the schema or among the saved queries.
+@derive(Copy, Eq, Show)
+pub enum Hit { Table(u64), Query(u64) }
+
 /// Moves the selection by `by` among `count` matches and keeps it in view.
 pub fn Finder.move_by(mut f: Finder, by: i64, count: u64) {
     if count == 0 { f.picked = 0; f.top = 0; return }
@@ -28,22 +32,27 @@ pub fn Finder.scroll(mut f: Finder, by: i64, count: u64) {
     f.top = std.num.min(std.num.max(f.top.to_i64() + by, 0).to_u64(), last)
 }
 
-/// The places in `schema` of the tables that match `text`, best first. `open` holds the
-/// `sql_name`s that lead the list while nothing is typed.
-pub fn find_tables(schema: Vec<Relation>, open: Vec<str>, text: str) -> Vec<u64> {
+/// The tables and the named queries that match `text`, best first. `open` holds the `sql_name`s
+/// that lead the list while nothing is typed.
+pub fn find(schema: Vec<Relation>, queries: Vec<str>, open: Vec<str>, text: str) -> Vec<Hit> {
     let want = std.text.lower(text.trim().clone())
-    let found: Vec<u64> = []
+    let found: Vec<Hit> = []
     if want == "" {
-        for i in 0..schema.len() { if open.contains(schema[i].sql_name()) { found.push(i) } }
-        for i in 0..schema.len() { if !open.contains(schema[i].sql_name()) { found.push(i) } }
+        for i in 0..schema.len() { if open.contains(schema[i].sql_name()) { found.push(.Table(i)) } }
+        for i in 0..schema.len() { if !open.contains(schema[i].sql_name()) { found.push(.Table(i)) } }
+        for i in 0..queries.len() { found.push(.Query(i)) }
         return found
     }
     let ranked: Vec<(u64, u64, u64)> = []
     for i in 0..schema.len() {
         if rank(schema[i], want) is .Some(r) { ranked.push((r, schema[i].title().len(), i)) }
     }
+    for i in 0..queries.len() {
+        // Counted on from the tables, which come first among equals.
+        if rank_name(std.text.lower(queries[i]), want) is .Some(r) { ranked.push((r, queries[i].len(), schema.len() + i)) }
+    }
     ranked.sort()
-    for r in ranked { found.push(r.2) }
+    for r in ranked { found.push(if r.2 < schema.len() { Hit.Table(r.2) } else { Hit.Query(r.2 - schema.len()) }) }
     found
 }
 
