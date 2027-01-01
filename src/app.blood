@@ -94,6 +94,8 @@ pub enum Dialog {
     Cell
     /// SQL that changes every row of a table, held until someone agrees.
     WideWrite { tab: u64, base: u64, sql: str, writes: Vec<WideWrite> }
+    /// Going to a table by name.
+    Find(Finder)
 }
 
 @derive(Copy, Eq, Show)
@@ -213,6 +215,13 @@ pub enum Msg {
     SideFilter(str)
     Expand(str)
     OpenTable(u64)
+    /// Opens the search for a table, or closes it.
+    Find
+    FindText(str)
+    FindMove(i64)
+    FindScroll(i64)
+    /// Opens the selected match.
+    FindGo
     OpenHistory(u64)
     NewQuery
     SelectTab(u64)
@@ -277,6 +286,13 @@ priv const CELL_ADVANCE: f32 = 7.25
 pub fn App.tab_index(a: App, id: u64) -> Option<u64> {
     for i in 0..a.tabs.len() { if a.tabs[i].id == id { return .Some(i) } }
     .None
+}
+
+/// The tables that match `text`, as places in the schema, best first.
+pub fn App.found(a: App, text: str) -> Vec<u64> {
+    let open: Vec<str> = []
+    for t in a.tabs { if t.kind is .Data { open.push(t.rel.sql_name()) } }
+    find_tables(a.schema, open, text)
 }
 
 pub fn App.active_index(a: App) -> Option<u64> { a.tab_index(a.active) }

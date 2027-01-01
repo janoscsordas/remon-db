@@ -57,6 +57,7 @@ build/remon postgres://me@host/shop  # PostgreSQL
 | --- | --- |
 | Ctrl+Enter | Run the selection, or the statement under the caret |
 | Ctrl+Shift+Enter | Run everything |
+| Ctrl+P | Go to a table by typing part of its name |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | New query, close tab, next tab |
 | Enter or F2 | Edit the selected cell |
 | Delete, Ctrl+Delete | Set the cell to NULL, delete the row |

@@ -1,0 +1,83 @@
+/// Going to a table by typing part of its name.
+namespace remon
+
+/// The most matches that are listed.
+pub const FIND_LIMIT: u64 = 50
+/// How many of them are in view at once.
+pub const FIND_ROWS: u64 = 10
+
+@derive(Eq, Show)
+pub struct Finder {
+    pub text: str = ""
+    /// The selected match, and the first one in view.
+    pub picked: u64 = 0
+    pub top: u64 = 0
+}
+
+/// Moves the selection by `by` among `count` matches and keeps it in view.
+pub fn Finder.move_by(mut f: Finder, by: i64, count: u64) {
+    if count == 0 { f.picked = 0; f.top = 0; return }
+    let to = std.num.max(f.picked.to_i64() + by, 0).to_u64()
+    f.picked = std.num.min(to, count - 1)
+    if f.picked < f.top { f.top = f.picked }
+    if f.picked >= f.top + FIND_ROWS { f.top = f.picked + 1 - FIND_ROWS }
+}
+
+pub fn Finder.scroll(mut f: Finder, by: i64, count: u64) {
+    let last = if count > FIND_ROWS { count - FIND_ROWS } else { 0 }
+    f.top = std.num.min(std.num.max(f.top.to_i64() + by, 0).to_u64(), last)
+}
+
+/// The places in `schema` of the tables that match `text`, best first. `open` holds the
+/// `sql_name`s that lead the list while nothing is typed.
+pub fn find_tables(schema: Vec<Relation>, open: Vec<str>, text: str) -> Vec<u64> {
+    let want = std.text.lower(text.trim().clone())
+    let found: Vec<u64> = []
+    if want == "" {
+        for i in 0..schema.len() { if open.contains(schema[i].sql_name()) { found.push(i) } }
+        for i in 0..schema.len() { if !open.contains(schema[i].sql_name()) { found.push(i) } }
+        return found
+    }
+    let ranked: Vec<(u64, u64, u64)> = []
+    for i in 0..schema.len() {
+        if rank(schema[i], want) is .Some(r) { ranked.push((r, schema[i].title().len(), i)) }
+    }
+    ranked.sort()
+    for r in ranked { found.push(r.2) }
+    found
+}
+
+/// How well a table matches text in lower case; 0 is best.
+priv fn rank(r: Relation, want: str) -> Option<u64> {
+    let best = rank_name(std.text.lower(r.name), want)
+    let schema = std.text.lower(r.schema)
+    for dot in 0..want.len() {
+        if want.byte(dot) != 46 { continue }
+        if want[..dot] == schema {
+            let rest = want[dot + 1..].clone()
+            let in_schema = rank_name(std.text.lower(r.name), rest)
+            if in_schema is .Some(n) { if best is .Some(b) { best = .Some(std.num.min(b, n)) } else { best = .Some(n) } }
+        }
+    }
+    if best is .None && std.text.lower(r.title()).contains(want) { return .Some(4) }
+    best
+}
+
+priv fn rank_name(name: str, want: str) -> Option<u64> {
+    if name == want { return .Some(0) }
+    if name.starts_with(want) { return .Some(1) }
+    if name.contains(want) { return .Some(2) }
+    if in_order(name, want) { .Some(3) } else { .None }
+}
+
+/// Whether the letters of `want` appear in `name` in that order. Spaces do not count.
+priv fn in_order(name: str, want: str) -> bool {
+    let left: Vec<u32> = []
+    for c in want.chars() { let u: u32 = c; if u != 32 { left.push(u) } }
+    let at: u64 = 0
+    for c in name.chars() {
+        let u: u32 = c
+        if at < left.len() && left[at] == u { at += 1 }
+    }
+    at == left.len()
+}

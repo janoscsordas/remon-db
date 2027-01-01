@@ -474,3 +474,115 @@ test "a remembered password is used, replaced and deleted, and read only holds o
         deliver(mut r, .Forget(0))
     }
 }
+
+const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+fn finding(r: Rig) -> bool { r.held.a.dialog is .Find(_) }
+
+test "Ctrl+P, part of a name and Enter open a table" {
+    provide { Native, std.sys.Host } {
+        let r = opened("CREATE TABLE customers(x); CREATE TABLE order_items(x); CREATE TABLE orders(x);")
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        assert finding(r)
+        words(mut r, "ordit")
+        key(mut r, .Enter, ui.Mods {})
+        assert !finding(r)
+        assert r.held.a.tabs.len() == 2
+        assert r.held.a.tabs[1].title == "order_items"
+        // From the grid: the search starts empty again, and the open table leads the list.
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        assert r.held.a.dialog == Dialog.Find(Finder {})
+        words(mut r, "ord")
+        key(mut r, .Down, ui.Mods {})
+        key(mut r, .Up, ui.Mods {})
+        key(mut r, .Enter, ui.Mods {})
+        assert r.held.a.tabs.len() == 2
+        assert r.held.a.tabs[1].title == "orders"
+        // The query's SQL was not typed into.
+        assert r.held.a.tabs[0].editor.text.starts_with("CREATE TABLE customers")
+        assert !r.held.a.tabs[0].editor.text.contains("ordit")
+        r.held.a.session.close()
+    }
+}
+
+test "closing the search gives the keyboard back" {
+    provide { Native, std.sys.Host } {
+        let r = opened("CREATE TABLE a(x);")
+        let sql = r.held.a.tabs[0].editor.text.clone()
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        words(mut r, "zzz")
+        key(mut r, .Enter, ui.Mods {})
+        assert finding(r)
+        key(mut r, .Escape, ui.Mods {})
+        assert !finding(r)
+        words(mut r, "1")
+        assert r.held.a.tabs[0].editor.text == "${sql}1"
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        assert !finding(r)
+        words(mut r, "2")
+        assert r.held.a.tabs[0].editor.text == "${sql}12"
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        click(mut r, 1200.0, 700.0)
+        assert !finding(r)
+        assert r.held.a.tabs.len() == 1
+        words(mut r, "3")
+        assert r.held.a.tabs[0].editor.text == "${sql}123"
+        r.held.a.session.close()
+    }
+}
+
+test "the search keeps a cell that is being edited" {
+    provide { Native, std.sys.Host } {
+        let r = opened(SHOP)
+        click_on(mut r, side().child("list").index(0).child("name"))
+        click_cell(mut r, 0, 2)
+        key(mut r, .Enter, ui.Mods {})
+        assert r.held.a.tabs[1].grid.editing is .Some(_)
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        assert finding(r)
+        key(mut r, .Escape, ui.Mods {})
+        assert r.w.focused() == cell_field_id()
+        assert r.held.a.tabs[1].grid.editing is .Some(_)
+        r.held.a.session.close()
+    }
+}
+
+test "the search works with the mouse and scrolls" {
+    provide { Native, std.sys.Host } {
+        let sql = ""
+        for i in 10..40 { sql.push("CREATE TABLE t$i(x);") }
+        let r = opened(sql)
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        for _ in 0..12 { key(mut r, .Down, ui.Mods {}) }
+        key(mut r, .Tab, ui.Mods {})
+        key(mut r, .Tab, ui.Mods { shift: true })
+        assert r.held.a.dialog == Dialog.Find(Finder { picked: 12, top: 4 })
+        let list = root().child("finder").child("place").child("card").child("list")
+        let .Some(at) = r.w.rect_of(list) else { assert false; return }
+        input(mut r, .Move { x: at.x + 50.0, y: at.y + 50.0 })
+        input(mut r, .Wheel { x: at.x + 50.0, y: at.y + 50.0, dx: 0.0, dy: 20.0 })
+        assert r.held.a.dialog == Dialog.Find(Finder { picked: 12, top: 5 })
+        click_on(mut r, list.index(2).child("name"))
+        assert !finding(r)
+        assert r.held.a.tabs[1].title == "t17"
+        r.held.a.session.close()
+    }
+}
+
+test "the search stays closed over a question and without a database" {
+    provide { Native, std.sys.Host } {
+        let r = opened(SHOP)
+        r.held.a.dialog = .Disconnect
+        step(mut r)
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        assert r.held.a.dialog == Dialog.Disconnect
+        deliver(mut r, .Find)
+        assert r.held.a.dialog == Dialog.Disconnect
+        r.held.a.dialog = .None
+        deliver(mut r, .Disconnect)
+        assert !r.held.a.connected
+        key(mut r, .Char { ch: 'p' }, CTRL)
+        assert !finding(r)
+    }
+}

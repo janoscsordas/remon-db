@@ -1,0 +1,64 @@
+namespace remon
+
+fn rels(names: Vec<str>) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for n in names {
+        let at = n.split(".")
+        out.push(if at.len() > 1 { Relation { schema: at[0].clone(), name: at[1].clone() } } else { Relation { schema: "public", name: n.clone() } })
+    }
+    out
+}
+
+fn found(names: Vec<str>, text: str) -> Vec<str> {
+    let all = rels(names)
+    let out: Vec<str> = []
+    for i in find_tables(all, [], text) { out.push(all[i].title()) }
+    out
+}
+
+test "letters in order find a table, whatever their case" {
+    assert found(["customers", "order_items"], "ORDIT") == ["order_items"]
+    assert found(["Customers", "remon people"], "cust") == ["Customers"]
+    assert found(["remon people"], "remon pe") == ["remon people"]
+    assert found(["order_items"], "order it") == ["order_items"]
+    assert found(["order_items"], "itord") == []
+    assert found(["a"], "aa") == []
+    assert found(["számla"], "szml") == ["számla"]
+}
+
+test "better matches come first" {
+    assert found(["o_r_d_e_r", "my_order", "order_items", "order"], "order") == ["order", "order_items", "my_order", "o_r_d_e_r"]
+    assert found(["archive.order_items", "order_items_by_month", "order_items"], "ordit") == ["order_items", "archive.order_items", "order_items_by_month"]
+}
+
+test "a schema and a dot narrow the list" {
+    let all: Vec<str> = ["archive.orders", "archive.items", "orders", "sales.archived"]
+    assert found(all, "archive.") == ["archive.items", "archive.orders"]
+    assert found(all, "Archive.ord") == ["archive.orders"]
+    assert found(all, "public.ord") == ["orders"]
+    assert found(all, "nowhere.") == []
+}
+
+test "without text the open tables lead" {
+    let all = rels(["a", "b", "c"])
+    assert find_tables(all, [all[2].sql_name()], " ") == [2, 0, 1]
+    assert find_tables([], [], "") == []
+}
+
+test "the selection stays inside the list and in view" {
+    let f = Finder {}
+    f.move_by(-1, 30)
+    assert f.picked == 0
+    f.move_by(10, 30)
+    assert f.picked == 10
+    assert f.top == 1
+    f.move_by(100, 30)
+    assert f.picked == 29
+    assert f.top == 20
+    f.scroll(5, 30)
+    assert f.top == 20
+    f.scroll(-50, 30)
+    assert f.top == 0
+    f.move_by(1, 0)
+    assert f.picked == 0
+}

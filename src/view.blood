@@ -36,6 +36,7 @@ priv fn draw_main(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
     v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
     v.key(.Char { ch: 's' }, cmd, .Apply)
     v.key(.Char { ch: 'i' }, cmd, .Inspector)
+    v.key(.Char { ch: 'p' }, cmd, .Find)
     v.key(.Tab, cmd, .NextTab)
     v.key(.Enter, cmd, .Run { all: false })
     v.key(.Enter, ui.Mods { cmd: true, shift: true }, .Run { all: true })
@@ -207,7 +208,7 @@ priv fn draw_empty(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
         v.text_box("t", "Pick a table to see its rows", .Hug, .Hug, ink(mut v, p.text, 20.0, SANS_SEMIBOLD))
         push(mut v, p, "new", "New query", .Primary, false, .NewQuery)
         v.col("keys", ui.Box { w: .Fixed { pt: 250.0 }, gap: 9.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
-            let keys = [("New query", "Ctrl T"), ("Run the statement", "Ctrl Enter"), ("Save changes", "Ctrl S"), ("Inspect a row", "Ctrl I")]
+            let keys = [("Go to a table", "Ctrl P"), ("New query", "Ctrl T"), ("Run the statement", "Ctrl Enter"), ("Save changes", "Ctrl S"), ("Inspect a row", "Ctrl I")]
             for i in 0..keys.len() {
                 v.row_ix(i, ui.Box {}) { mut v =>
                     v.text_box("what", keys[i].0, .Fill, .Hug, ink(mut v, p.muted, 13.0))
@@ -524,6 +525,7 @@ priv fn draw_toast(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
 
 priv fn draw_dialog(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
     if a.dialog == Dialog.None { return }
+    if a.dialog is .Find(f) { draw_finder(mut v, p, a, f); return }
     let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.5)) })
     let card = v.style(ui.Style {
         overlay: true, bg: .Some(p.raised), border_w: 1.0, border: .Some(p.line), radius: 12.0, pad: ui.Insets.all(20.0)
@@ -569,7 +571,7 @@ priv fn draw_dialog(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
                         push(mut v, p, "yes", "Save value", .Primary, false, .CellSave)
                     }
                 }
-                .None => ()
+                .Find(_) | .None => ()
             }
         }
     }

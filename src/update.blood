@@ -60,7 +60,27 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
                 a.expanded = a.expanded.filter { x => x != name }
             } else { a.expanded.push(name.clone()) }
         }
-        .OpenTable(i) => a.open_table(i, mut c)
+        .OpenTable(i) => {
+            if a.dialog is .Find(_) { a.dialog = .None }
+            a.open_table(i, mut c)
+        }
+        .Find => {
+            if a.dialog is .Find(_) { a.close_finder(mut c) }
+            else if a.connected && a.dialog == Dialog.None {
+                a.menu = .None
+                a.dialog = .Find(Finder {})
+                c.focus(find_field_id())
+            }
+        }
+        .FindText(s) => if a.dialog is .Find(_) { a.dialog = .Find(Finder { text: s.clone() }) }
+        .FindMove(by) => a.move_finder(by, false)
+        .FindScroll(by) => a.move_finder(by, true)
+        .FindGo => if a.dialog.clone() is .Find(f) {
+            if a.found(f.text).get_cloned(f.picked) is .Some(i) {
+                a.dialog = .None
+                a.open_table(i, mut c)
+            }
+        }
         .OpenHistory(i) => {
             if a.store.history.get_cloned(i) is .Some(h) { a.new_query(h.sql, mut c) }
         }
@@ -238,7 +258,9 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
             a.dialog = .None
         }
         .Dismiss => {
-            if a.dialog != Dialog.None { a.dialog = .None } else { a.menu = .None }
+            if a.dialog is .Find(_) { a.close_finder(mut c) }
+            else if a.dialog != Dialog.None { a.dialog = .None }
+            else { a.menu = .None }
         }
         .HideToast(seq) => if a.toast is .Some(t) && t.seq == seq { a.toast = .None }
         .Commit => a.enqueue(.Transaction, Request.sql("COMMIT"), mut c)
@@ -629,6 +651,21 @@ priv fn App.close_tab(mut a: App, id: u64, mut c: ui.Cmds<Msg>) needs { Native }
     a.drop_jobs(id)
     let _ = try a.tabs.remove(i)
     if a.active == id && a.tabs.len() > 0 { a.select_tab(a.tabs[std.num.min(i, a.tabs.len() - 1)].id, mut c) }
+}
+
+/// Gives the keyboard back to what was open behind the search.
+priv fn App.close_finder(mut a: App, mut c: ui.Cmds<Msg>) {
+    a.dialog = .None
+    if a.active_index() is .Some(i) {
+        c.focus(if a.tabs[i].kind is .Query { editor_id() } else if a.tabs[i].grid.editing is .Some(_) { cell_field_id() } else { grid_id() })
+    }
+}
+
+priv fn App.move_finder(mut a: App, by: i64, scroll: bool) {
+    let .Find(f) = a.dialog.clone() else { return }
+    let count = std.num.min(a.found(f.text).len(), FIND_LIMIT)
+    if scroll { f.scroll(by, count) } else { f.move_by(by, count) }
+    a.dialog = .Find(f)
 }
 
 /// Shows a table. It takes the place of a table nobody worked in, so looking through a database
