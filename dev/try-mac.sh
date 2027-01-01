@@ -21,7 +21,15 @@ press 'key code 36'; sleep 1; shot real-3-table
 press 'keystroke "t" using command down'; press 'keystroke "select 40 + 2"'; press 'key code 36 using command down'; sleep 1; shot real-4-query
 press 'keystroke "a" using command down'; press 'keystroke "c" using command down'; echo "copied: $(pbpaste)"
 press 'key code 124'; press 'keystroke "z" using command down'; shot real-5-undo
-press 'keystroke "w" using command down'; kill -0 $pid && echo "Cmd+W kept the window"; shot real-6-closed
+# The tabs and the empty strip beside them lie under the title bar: the first must take a click,
+# the second must move the window.
+swiftc -o "$t/mouse" dev/mouse.swift
+where() { osascript -e "tell application \"System Events\" to get position of window 1 of (first process whose unix id is $pid)"; }
+at=$(where); x=${at%%,*}; y=${at##*, }; echo "window at $at"
+"$t/mouse" click $((x + 330)) $((y + 14)); sleep 1; shot real-6-tab-clicked
+"$t/mouse" drag $((x + 700)) $((y + 12)) 60 40; sleep 1; echo "after dragging: $(where)"; shot real-7-dragged
+press 'key code 48 using control down'; shot real-8-next-tab
+press 'keystroke "w" using command down'; kill -0 $pid && echo "Cmd+W kept the window"; shot real-9-closed
 press 'keystroke "q" using command down'; sleep 2
 if kill -0 $pid 2> /dev/null; then echo "Cmd+Q did not quit"; else echo "Cmd+Q quit"; fi
 cat "$t/log"; ls -la "$XDG_CONFIG_HOME/remon-db"; cat "$XDG_CONFIG_HOME/remon-db/tabs.json"

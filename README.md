@@ -39,6 +39,11 @@ Download `remon-VERSION-linux-x86_64.tar.gz` from the
 It runs on 64-bit Intel and AMD systems with glibc 2.36 or newer, such as Debian 12, and needs a
 Vulkan driver. remon is young, and so is Blood: treat it as a beta.
 
+On a Mac with Apple Silicon and macOS 15 or newer, open `remon-VERSION-macos-arm64.dmg` and drag remon to Applications. The
+app is not signed with an Apple developer account, so macOS refuses to open it the first time. Try once, then choose Open
+Anyway in System Settings, under Privacy & Security. After an update macOS may ask again whether remon may read the passwords
+it kept in the Keychain.
+
 ## Build and run
 
 You need Blood 0.0.28, Clang, lld, the `sqlite3` and `libpq` libraries with their headers, and
@@ -69,6 +74,9 @@ build/remon postgres://me@host/shop  # PostgreSQL
 | Ctrl+C, Ctrl+Shift+C | Copy the cell, copy the row as JSON |
 | Ctrl+I | Show or hide the row inspector |
 | Ctrl+R or F5 | Refresh |
+
+On a Mac these are Cmd instead of Ctrl, except Ctrl+Tab. Backspace also works as Delete in the grid. In the editor, Option moves
+by word and Cmd to the ends of the line.
 
 The interface uses Adwaita Sans and Adwaita Mono when they are installed, and the system's fonts
 otherwise.

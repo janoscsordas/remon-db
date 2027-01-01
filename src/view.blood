@@ -3,6 +3,8 @@ namespace remon
 
 priv const SIDE_W: f32 = 248.0
 priv const TABS_H: f32 = 40.0
+/// macOS draws the window's buttons over the top of the sidebar.
+priv const BUTTONS_H: f32 = if std.os.macos() { 24.0 } else { 0.0 }
 priv const STATUS_H: f32 = 38.0
 priv const TOOLS_H: f32 = 48.0
 priv const INSPECT_W: f32 = 300.0
@@ -73,7 +75,7 @@ priv fn draw_main(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
 priv fn draw_side(mut v: ui.View<Msg>, p: Palette, page: Palette, a: App) {
     let shell = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
     v.col("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, style: shell }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed { pt: 62.0 }, align: .Center, gap: 11.0, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 62.0 + BUTTONS_H }, align: .Center, gap: 11.0, pad: ui.Insets { top: BUTTONS_H, left: 14.0, right: 10.0 } }) { mut v =>
             draw_mark(mut v, p, "mark", 28.0)
             v.col("names", ui.Box { gap: 2.0 }) { mut v =>
                 v.text_box("title", a.current.title(), .Fill, .Fixed { pt: 17.0 }, ink(mut v, p.text, 14.0, SANS_SEMIBOLD))
