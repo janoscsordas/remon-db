@@ -243,6 +243,7 @@ test "an open transaction shows, and rolling it back undoes the work" {
         key(mut r, .Char { ch: 'a' }, ui.Mods { cmd: true })
         words(mut r, "BEGIN; DELETE FROM item;")
         key(mut r, .Enter, ui.Mods { cmd: true, shift: true })
+        click_on(mut r, root().child("dialog").child("card").child("go").child("yes"))
         assert r.held.a.in_tx
         click_on(mut r, status().child("rollback"))
         assert !r.held.a.in_tx
@@ -268,7 +269,7 @@ test "the password is typed as dots and never stored" {
 }
 
 test "settings survive a round trip and a damaged file is kept aside" {
-    provide { std.sys.Host } {
+    provide { Native, std.sys.Host } {
         let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
         let dir = "$base/remon-test-${std.sys.Clock.now()}"
         let st = Store { light: true }
@@ -280,5 +281,196 @@ test "settings survive a round trip and a damaged file is kept aside" {
         assert Store.load(dir) == .Some(Store {})
         assert std.sys.Fs.exists("$dir/state.json.damaged")?
         std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// ---- Connections, warnings and kept tabs ----
+
+/// A directory of its own with a database in it, so that nothing of the person running the tests
+/// is touched.
+fn scratch(name: str) -> str needs { Native, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/remon-$name-${std.sys.Clock.now()}"
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+    assert made
+    let r = rig()
+    r.held.a.form.fields.path = "$dir/shop.db"
+    deliver(mut r, .Connect { create: true })
+    assert r.held.a.form.error == ""
+    deliver(mut r, .NewQuery)
+    deliver(mut r, .Edit { cmd: .Type(SHOP), lines: 10, cols: 80 })
+    deliver(mut r, .Run { all: true })
+    assert r.held.a.tabs[0].error == ""
+    r.held.a.session.close()
+    dir
+}
+
+fn at_dir(dir: str) -> Rig needs { Native, std.sys.Fs } {
+    let r = rig()
+    r.held.a.config = dir.clone()
+    if Store.load(dir) is .Some(s) { r.held.a.store = s.clone() }
+    r
+}
+
+fn typed(mut r: Rig, sql: str) needs { Native, std.sys.Fs, std.sys.Clock } {
+    deliver(mut r, .NewQuery)
+    deliver(mut r, .Edit { cmd: .Type(sql.clone()), lines: 10, cols: 80 })
+}
+
+test "a read-only connection refuses edits and writes, and stays read only when its file is picked again" {
+    provide { Native, std.sys.Host } {
+        let dir = scratch("ro")
+        let r = at_dir(dir)
+        r.held.a.form.fields.path = "$dir/shop.db"
+        deliver(mut r, .FormReadOnly)
+        deliver(mut r, .FormColor("red"))
+        deliver(mut r, .Connect { create: false })
+        assert r.held.a.current.read_only
+        deliver(mut r, .Disconnect)
+
+        let again = at_dir(dir)
+        deliver(mut again, .PickFile("$dir/shop.db"))
+        assert again.held.a.current.read_only
+        assert again.held.a.current.color == "red"
+        assert again.held.a.store.saved.len() == 1
+        deliver(mut again, .OpenTable(0))
+        deliver(mut again, .Grid { cmd: .Replace("x"), rows: 10, width: 800.0 })
+        assert again.held.a.tabs[0].grid.editing is .None
+        deliver(mut again, .DeleteRow)
+        deliver(mut again, .AddRow { rows: 10 })
+        assert !again.held.a.tabs[0].staged.is_dirty()
+        typed(mut again, "INSERT INTO item VALUES (9, 'x', 1)")
+        deliver(mut again, .Run { all: true })
+        assert again.held.a.tabs[1].error == "attempt to write a readonly database"
+        again.held.a.session.close()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "choosing another file does not inherit the last connection's settings" {
+    provide { Native, std.sys.Host } {
+        let dir = scratch("other")
+        let r = rig()
+        r.held.a.form.fields = Saved { kind: "sqlite", path: "/prod.db", color: "red", read_only: true }
+        deliver(mut r, .PickFile("$dir/shop.db"))
+        assert r.held.a.connected
+        assert !r.held.a.current.read_only
+        assert r.held.a.current.color == ""
+        r.held.a.session.close()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a write without WHERE waits for an answer" {
+    provide { Native, std.sys.Host } {
+        let r = opened(SHOP)
+        typed(mut r, "DELETE FROM item")
+        deliver(mut r, .Run { all: true })
+        assert r.held.a.dialog is .WideWrite { .. }
+        assert !r.held.a.tabs[1].ran
+        deliver(mut r, .Dismiss)
+        assert !r.held.a.tabs[1].ran
+        deliver(mut r, .Run { all: true })
+        deliver(mut r, .Confirm)
+        assert r.held.a.dialog is .None
+        assert r.held.a.tabs[1].sets[0].affected == 3
+        r.held.a.session.close()
+    }
+}
+
+test "tabs and unsaved SQL come back, tables are read when shown and queries are not run" {
+    provide { Native, std.sys.Host } {
+        let dir = scratch("tabs")
+        let r = at_dir(dir)
+        deliver(mut r, .PickFile("$dir/shop.db"))
+        deliver(mut r, .OpenTable(0))
+        typed(mut r, "SELECT 'not finished'")
+        deliver(mut r, .SaveTabs)
+        // No goodbye: this is what a crash leaves.
+        r.held.a.session.close()
+
+        let again = at_dir(dir)
+        deliver(mut again, .PickFile("$dir/shop.db"))
+        assert again.held.a.tabs.len() == 2
+        assert again.held.a.active_index() == .Some(1)
+        assert again.held.a.tabs[1].editor.text == "SELECT 'not finished'"
+        assert !again.held.a.tabs[1].ran
+        assert again.held.a.tabs[0].sets.len() == 0
+        deliver(mut again, .SelectTab(again.held.a.tabs[0].id))
+        assert again.held.a.tabs[0].rows() == 3
+        again.held.a.session.close()
+
+        // Leaving before the schema was read keeps the tabs.
+        let hasty = at_dir(dir)
+        hasty.held.a.connected = true
+        hasty.held.a.restoring = true
+        hasty.held.a.current = Saved { kind: "sqlite", path: "$dir/shop.db" }
+        hasty.held.a.save_tabs()
+        let .Some(kept) = Workspaces.load(dir) else { assert false; return }
+        assert kept.all.len() == 1
+        assert kept.all[0].tabs.len() == 2
+
+        let last = at_dir(dir)
+        deliver(mut last, .Forget(0))
+        let .Some(gone) = Workspaces.load(dir) else { assert false; return }
+        assert gone.all.len() == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Needs PostgreSQL with password logins at REMON_TEST_KEYRING (host:port:user:password:database) and a
+/// keyring that may be written to. `dev/test-postgres.sh` provides both.
+test "a remembered password is used, replaced and deleted, and read only holds on PostgreSQL" {
+    provide { Native, std.sys.Host } {
+        let at = (std.sys.Env.var("REMON_TEST_KEYRING") ?? "").split(":")
+        if at.len() != 5 { return }
+        let form = Saved { kind: "postgres", host: at[0].clone(), port: at[1].clone(), user: at[2].clone(), database: at[4].clone(), remember: true, read_only: true }
+        let r = rig()
+        r.held.a.form.fields = form.clone()
+        r.held.a.form.touched = true
+
+        deliver(mut r, .Connect { create: false })
+        assert !r.held.a.connected
+        assert r.held.a.form.error.contains("The system keyring has no password for this connection.")
+
+        deliver(mut r, .FormPassword(at[3].clone()))
+        deliver(mut r, .Connect { create: false })
+        assert r.held.a.form.error == ""
+        assert r.held.a.toast is .None
+        typed(mut r, "CREATE TABLE nope(a int)")
+        deliver(mut r, .Run { all: true })
+        assert r.held.a.tabs[0].error.contains("read-only transaction")
+        deliver(mut r, .Disconnect)
+        assert r.held.a.form.password == ""
+
+        deliver(mut r, .OpenSaved(0))
+        assert r.held.a.connected
+        deliver(mut r, .Disconnect)
+
+        // A wrong password that was typed does not replace the one that works.
+        deliver(mut r, .EditSaved(0))
+        deliver(mut r, .FormPassword("wrong"))
+        deliver(mut r, .Connect { create: false })
+        assert !r.held.a.connected
+        deliver(mut r, .OpenSaved(0))
+        assert r.held.a.connected
+        deliver(mut r, .Disconnect)
+
+        deliver(mut r, .Forget(0))
+        assert r.held.a.form.error == ""
+        r.held.a.form.fields = form.clone()
+        deliver(mut r, .Connect { create: false })
+        assert !r.held.a.connected
+
+        // The password of a URL is kept too, and the URL is saved without it.
+        r.held.a.form.fields = Saved { kind: "postgres", host: "postgres://${at[2]}:${at[3]}@${at[0]}:${at[1]}/${at[4]}", remember: true }
+        r.held.a.form.touched = true
+        deliver(mut r, .Connect { create: false })
+        assert r.held.a.connected
+        assert !r.held.a.current.title().contains(at[3])
+        deliver(mut r, .Disconnect)
+        deliver(mut r, .OpenSaved(0))
+        assert r.held.a.connected
+        deliver(mut r, .Disconnect)
+        deliver(mut r, .Forget(0))
     }
 }

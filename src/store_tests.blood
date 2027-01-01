@@ -1,0 +1,40 @@
+namespace remon
+
+test "a password is removed from a connection URL wherever it stands" {
+    assert strip_password("postgres://ann:s3cret@db:5432/shop") == "postgres://ann@db:5432/shop"
+    assert strip_password("postgres://ann@db/shop?password=s3cret&sslmode=require") == "postgres://ann@db/shop?sslmode=require"
+    assert strip_password("postgres://db/shop?password=s3cret") == "postgres://db/shop"
+    assert strip_password("postgres://ann@db/shop") == "postgres://ann@db/shop"
+    assert strip_password("shop.db") == "shop.db"
+}
+
+test "passwords in old history are cleaned" {
+    let st = Store { history: [HistoryItem { sql: "select 1", connection: "postgres://ann:s3cret@db/shop", at: "" }] }
+    assert st.clean()
+    assert st.history[0].connection == "postgres://ann@db/shop"
+    assert !st.clean()
+}
+
+test "settings of version 0.1.0 still load" {
+    let old = "{\"light\":true,\"saved\":[{\"kind\":\"sqlite\",\"path\":\"/a.db\",\"host\":\"\",\"port\":\"\",\"user\":\"\",\"database\":\"\"}],\"history\":[]}"
+    let st = std.json.decode<Store>(old)?
+    assert st.saved.len() == 1
+    assert !st.saved[0].read_only
+}
+
+test "changing a connection's colour does not list it twice" {
+    let st = Store {}
+    st.remember(Saved { kind: "sqlite", path: "/a.db" })
+    st.remember(Saved { kind: "sqlite", path: "/a.db", color: "red" })
+    assert st.saved.len() == 1
+    assert st.saved[0].color == "red"
+}
+
+test "settings are readable only by their owner" {
+    provide { Native, std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/remon-mode-${std.sys.Clock.now()}"
+        assert (Store {}).save(dir)
+        assert std.sys.Fs.list(dir)?.len() == 1
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

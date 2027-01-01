@@ -47,18 +47,47 @@ priv fn draw_recent(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
             }
             v.scroll("list", ui.Box { h: .Fixed { pt: list_h }, gap: 2.0, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
                 if a.store.saved.len() == 0 {
-                    v.col("none", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", "Databases you open are kept here, without their passwords.", ink(mut v, p.muted, 13.0)) }
+                    v.col("none", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", "Databases you open are kept here.", ink(mut v, p.muted, 13.0)) }
                 }
                 for i in 0..a.store.saved.len() {
                     v.row_ix(i, ui.Box { h: .Fixed { pt: 50.0 }, align: .Center, gap: 8.0, style: row }) { mut v =>
                         v.on_click(.OpenSaved(i))
                         v.col("t", ui.Box { gap: 3.0 }) { mut v =>
-                            v.text_box("name", a.store.saved[i].title(), .Fill, .Fixed { pt: 16.0 }, ink(mut v, p.text, 13.5, SANS_MEDIUM))
+                            v.row("top", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center, gap: 7.0 }) { mut v =>
+                                if mark_color(a.store.saved[i].color) is .Some(c) { dot(mut v, "mark", c, 9.0) }
+                                v.text_box("name", a.store.saved[i].title(), .Hug, .Fixed { pt: 16.0 }, ink(mut v, p.text, 13.5, SANS_MEDIUM))
+                                if a.store.saved[i].read_only { symbol(mut v, "lock", Icon.Lock, p.faint, 10.0) }
+                                v.space()
+                            }
                             v.text_box("where", short_path(a.store.saved[i].detail(), a.home), .Fill, .Fixed { pt: 14.0 }, ink(mut v, p.faint, 11.5))
                         }
+                        icon_push(mut v, p, "edit", Icon.Pencil, "Change ${a.store.saved[i].title()}", p.faint, .EditSaved(i))
                         icon_push(mut v, p, "x", Icon.Close, "Forget ${a.store.saved[i].title()}", p.faint, .Forget(i))
                     }
                 }
+            }
+        }
+    }
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, c: ui.Color, size: f32) {
+    v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: v.style(ui.Style { bg: .Some(c), radius: size / 2.0 }) })
+}
+
+/// The colour and the read-only switch, which both kinds of database have.
+priv fn draw_options(mut v: ui.View<Msg>, p: Palette, a: App) {
+    v.row("options", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0 }) { mut v =>
+        tick_box(mut v, p, "ro", "Read only", a.form.fields.read_only, .FormReadOnly)
+        v.space()
+        v.text_box("l", "Colour", .Hug, .Hug, ink(mut v, p.muted, 12.0))
+        v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        for i in 0..MARKS.len() {
+            let on = a.form.fields.color == MARKS[i]
+            let ring = v.style(ui.Style { radius: 13.0, border_w: 2.0, border: .Some(if on { p.text } else { ui.Color.clear() }), bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover) })
+            v.row_ix(i, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: ring }) { mut v =>
+                v.on_click(.FormColor(if on { "" } else { MARKS[i] }))
+                v.describe_click_label("${MARKS[i]}${if on { ", chosen" } else { "" }}")
+                if mark_color(MARKS[i]) is .Some(c) { dot(mut v, "c", c, 14.0) }
             }
         }
     }
@@ -82,9 +111,10 @@ priv fn labelled(mut v: ui.View<Msg>, p: Palette, key: str, label: str, hint: st
 priv fn draw_sqlite(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
     let busy = a.job is .Some(_)
     labelled(mut v, p, "path", "Database file", "~/data/app.db", a.form.fields.path, { move s => .FormPath(s) })
+    draw_options(mut v, p, a)
     v.row("go", ui.Box { gap: 8.0 }) { mut v =>
         push(mut v, p, "open", if busy { "Opening…" } else { "Open" }, .Primary, busy, .Connect { create: false })
-        push(mut v, p, "create", "Create new file", .Plain, busy, .Connect { create: true })
+        push(mut v, p, "create", "Create new file", .Plain, busy || a.form.fields.read_only, .Connect { create: true })
     }
     let shell = v.style(ui.Style { border_w: 1.0, border: .Some(p.line), radius: 7.0, clip_children: true })
     let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pad: ui.Insets.xy(10.0, 0.0) })
@@ -94,7 +124,7 @@ priv fn draw_sqlite(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
             v.text_box("dir", short_path(a.form.dir, a.home), .Fill, .Hug, ink(mut v, p.muted, 12.5))
         }
         rule_h(mut v, p, "line")
-        v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min(std.num.clamp(h - 440.0, 120.0, 330.0), std.num.max(a.form.entries.len(), 1).to_f32() * 28.0 + 4.0) } }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min(std.num.clamp(h - 486.0, 120.0, 330.0), std.num.max(a.form.entries.len(), 1).to_f32() * 28.0 + 4.0) } }) { mut v =>
             if a.form.entries.len() == 0 { v.text_box("none", "No folders or databases here.", .Fill, .Fixed { pt: 32.0 }, v.style(ui.Style { color: .Some(p.faint), pad: ui.Insets.xy(12.0, 0.0) })) }
             for i in 0..std.num.min(a.form.entries.len(), 300) {
                 let e = a.form.entries[i].clone()
@@ -130,9 +160,14 @@ priv fn draw_postgres(mut v: ui.View<Msg>, p: Palette, a: App) {
             draw_password(mut v, p, a.form.password)
         }
     }
-    v.text("note", "The password is not saved. A ~/.pgpass file works too.", ink(mut v, p.faint, 12.0))
+    v.row("keep", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        tick_box(mut v, p, "remember", "Remember password", f.remember, .FormRemember)
+        v.text_box("note", if f.remember { "Kept in your system keyring" } else { "A ~/.pgpass file works too" }, .Fill, .Hug, ink(mut v, p.faint, 12.0))
+    }
+    draw_options(mut v, p, a)
     v.row("go", ui.Box { gap: 8.0 }) { mut v =>
         push(mut v, p, "open", if busy { "Connecting…" } else { "Connect" }, .Primary, busy, .Connect { create: false })
+        if busy { push(mut v, p, "stop", "Cancel", .Quiet, false, .StopConnecting) }
     }
 }
 

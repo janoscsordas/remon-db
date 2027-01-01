@@ -38,6 +38,7 @@ pub fn main() -> u8 {
             a.clip = .None
             move c
         }
+        app.save_tabs()
         app.session.close()
         0
     }

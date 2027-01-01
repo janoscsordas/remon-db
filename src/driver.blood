@@ -2,12 +2,13 @@
 namespace remon
 
 pub extern service Native {
-    fn open(kind: u32, target: [u8]) -> u64 = "remon_db_open"
+    fn open(kind: u32, target: [u8], password: [u8], account: [u8]) -> u64 = "remon_db_open"
     fn submit(h: u64, req: [u8]) -> i32 = "remon_db_submit"
     fn poll(h: u64) -> i64 = "remon_db_poll"
     fn take(h: u64, mut out: [u8]) -> i64 = "remon_db_take"
     fn cancel(h: u64) = "remon_db_cancel"
     fn close(h: u64) = "remon_db_close"
+    fn write_private(path: [u8], data: [u8]) -> i32 = "remon_db_write_private"
 }
 
 @derive(Copy, Eq, Show)
@@ -19,11 +20,41 @@ pub struct Session { priv raw: u64 = 0 }
 
 pub fn Session.is_open(s: Session) -> bool { s.raw != 0 }
 
-/// Starts connecting. The first `poll` reply says whether it worked.
-pub fn Session.open(dialect: Dialect, target: str, create: bool) -> Session needs { Native } {
+/// How to open a database. The password is kept in the system keyring under `account`.
+@derive(Eq, Show)
+pub struct Access {
+    pub read_only: bool = false
+    pub password: str = ""
+    pub account: str = ""
+    /// Look the password up when none is given, and keep one that worked.
+    pub remember: bool = false
+    /// Delete the password that was kept before.
+    pub drop: bool = false
+}
+
+/// Starts connecting. The first `poll` reply says whether it worked. It holds one text value when
+/// the keyring could not do its part.
+pub fn Session.open(dialect: Dialect, target: str, create: bool, how: Access = Access {}) -> Session needs { Native } {
     let kind: u32 = match dialect { .Postgres => 2, .Sqlite => if create { 1 } else { 0 } }
-    let bytes = std.bytes.of_str(target)
-    Session { raw: Native.open(kind, bytes.view_of()) }
+    if how.read_only { kind += 16 }
+    if how.remember { kind += 32 + 64 }
+    if how.drop { kind += 128 }
+    start(kind, target, how.password, how.account)
+}
+
+/// Deletes the password kept under `account`. The reply says whether it worked.
+pub fn Session.forget(account: str) -> Session needs { Native } { start(3, "", "", account) }
+
+priv fn start(kind: u32, target: str, password: str, account: str) -> Session needs { Native } {
+    let (t, p, a) = (std.bytes.of_str(target), std.bytes.of_str(password), std.bytes.of_str(account))
+    Session { raw: Native.open(kind, t.view_of(), p.view_of(), a.view_of()) }
+}
+
+/// Replaces a file in one step, so that a crash leaves the old or the new one. Only this user can
+/// read it.
+pub fn write_private(path: str, text: str) -> bool needs { Native } {
+    let (p, t) = (std.bytes.of_str(path), std.bytes.of_str(text))
+    Native.write_private(p.view_of(), t.view_of()) == 1
 }
 
 pub fn Session.submit(s: Session, r: Request) -> bool needs { Native } {

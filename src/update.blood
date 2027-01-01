@@ -3,13 +3,16 @@
 namespace remon
 
 priv const POLL_MS: i64 = 8
+priv const SAVE_TABS_MS: i64 = 800
 priv const QUERY_ROWS: u64 = 10_000
 
-pub fn App.start(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+pub fn App.start(mut a: App) needs { Native, std.sys.Fs, std.sys.Env } {
     a.config = config_dir()
     a.home = std.sys.Env.var("HOME") ?? "/"
-    if Store.load(a.config) is .Some(s) { a.store = s.clone() }
-    else {
+    if Store.load(a.config) is .Some(s) {
+        a.store = s.clone()
+        if a.store.clean() { a.persist() }
+    } else {
         a.form.error = "Cannot read ${a.config}/state.json, so nothing is remembered this time."
         a.config = ""
     }
@@ -28,16 +31,23 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         .FormDatabase(s) => a.form.fields.database = s.clone()
         .FormPassword(s) => a.form.password = s.clone()
         .Browse(dir) => a.browse(dir)
-        .PickFile(path) => { a.form.fields.path = path.clone(); a.connect(false, mut c) }
+        .PickFile(path) => { 
+            a.fill_form(Saved { kind: "sqlite", path: path.clone() })
+            a.connect(false, mut c)
+        }
+        .FormColor(s) => { a.form.fields.color = s.clone(); a.form.touched = true }
+        .FormReadOnly => { a.form.fields.read_only = !a.form.fields.read_only; a.form.touched = true }
+        .FormRemember => { a.form.fields.remember = !a.form.fields.remember; a.form.touched = true }
         .Connect { create } => a.connect(create, mut c)
+        .StopConnecting => if !a.connected && a.job is .Some(_) { a.session.close(); a.job = .None }
         .OpenSaved(i) => {
             if a.store.saved.get_cloned(i) is .Some(s) {
-                a.form.fields = s
-                a.form.password = ""
+                a.fill_form(s)
                 a.connect(false, mut c)
             }
         }
-        .Forget(i) => { let _ = try a.store.saved.remove(i); a.persist() }
+        .EditSaved(i) => if a.job is .None && a.store.saved.get_cloned(i) is .Some(s) { a.fill_form(s) }
+        .Forget(i) => a.forget(i, mut c)
         .Disconnect => {
             if a.in_tx || a.has_staged() { a.dialog = .Disconnect } else { a.disconnect() }
         }
@@ -65,7 +75,7 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         }
         .CloseTab(id) => {
             if a.tab_index(id) is .Some(i) {
-                if a.tabs[i].staged.is_dirty() { a.dialog = .CloseTab(id) } else { a.close_tab(id) }
+                if a.tabs[i].staged.is_dirty() { a.dialog = .CloseTab(id) } else { a.close_tab(id, mut c) }
             }
         }
         .Edit { cmd, lines, cols } => a.edit(cmd, lines, cols)
@@ -143,7 +153,7 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         .DeleteRow => {
             if a.active_index() is .Some(i) && a.tabs[i].rows() > 0 {
                 let why = a.tabs[i].locked(a.tabs[i].first_col())
-                if a.tabs[i].kind is .Data && a.tabs[i].key != RowKey.None {
+                if a.tabs[i].kind is .Data && a.tabs[i].key != RowKey.None && !a.tabs[i].read_only {
                     let n = a.tabs[i].sets[0].rows
                     a.tabs[i].staged.toggle_delete(a.tabs[i].grid.row, n)
                     let left = a.tabs[i].rows()
@@ -220,7 +230,8 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         .ExportNow => a.export(mut c)
         .Confirm => {
             match a.dialog.clone() {
-                .CloseTab(id) => a.close_tab(id)
+                .CloseTab(id) => a.close_tab(id, mut c)
+                .WideWrite { tab, base, sql, .. } => a.send(tab, base, sql, mut c)
                 .Disconnect => a.disconnect()
                 _ => ()
             }
@@ -234,7 +245,13 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
         .Rollback => a.enqueue(.Transaction, Request.sql("ROLLBACK"), mut c)
         .Theme => { a.store.light = !a.store.light; a.persist() }
         .Inspector => a.inspector = !a.inspector
-        .Quit => { a.session.close(); c.quit() }
+        .SaveTabs => { a.save_waiting = false; a.save_tabs() }
+        .Quit => { a.save_tabs(); a.session.close(); c.quit() }
+    }
+    let quiet = msg is .Poll | .SaveTabs | .HideToast(_)
+    if a.connected && !a.save_waiting && !quiet {
+        a.save_waiting = true
+        c.after(std.time.millis(SAVE_TABS_MS), .SaveTabs)
     }
 }
 
@@ -309,25 +326,35 @@ priv fn App.poll(mut a: App, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
 priv fn App.finish(mut a: App, job: Job, reply: Reply, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
     match job {
         .Connect => {
+            let note = if reply.sets.len() > 0 { reply.sets[0].text(0, 0) } else { "" }
             if !reply.ok {
                 a.session.close()
-                a.form.error = reply.error.clone()
+                a.form.error = if note == "" { reply.error.clone() } else { "${reply.error}\n$note" }
                 return
             }
             a.connected = true
+            a.restoring = true
             a.form.password = ""
+            a.form.fields = a.current.clone()
+            a.form.touched = false
+            if note != "" { a.say("Connected, but ${if a.current.remember { "your password was not saved" } else { "the saved password was not deleted" }}.\n$note", .Bad, mut c) }
             a.store.remember(a.current)
             a.persist()
             a.enqueue(.Schema { views: true }, schema_request(a.dialect, true), mut c)
+        }
+        .Forget => {
+            a.session.close()
+            if !reply.ok { a.form.error = "The saved password could not be deleted.\n${reply.error}" }
         }
         .Schema { views } => {
             if reply.ok && reply.sets.len() > 0 {
                 a.schema = read_schema(reply.sets[0])
                 a.collect_words()
+                a.restore_tabs(mut c)
             } else if views {
                 // One broken view fails the query, so try again without their columns.
                 a.enqueue(.Schema { views: false }, schema_request(a.dialect, false), mut c)
-            } else { a.say(reply.error, .Bad, mut c) }
+            } else { a.say(reply.error, .Bad, mut c); a.restore_tabs(mut c) }
         }
         .Page(id) => {
             let i = a.tab_index(id) ?? return
@@ -402,6 +429,7 @@ priv fn App.finish(mut a: App, job: Job, reply: Reply, mut c: ui.Cmds<Msg>) need
 priv fn App.connect(mut a: App, create: bool, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
     if a.job is .Some(_) { return }
     let f = a.form.fields.clone()
+    f.host = f.host.trim().clone()
     let sqlite = f.kind == "sqlite"
     if sqlite {
         let path = f.path.trim().clone()
@@ -413,18 +441,52 @@ priv fn App.connect(mut a: App, create: bool, mut c: ui.Cmds<Msg>) needs { Nativ
         }
         f.path = path
     }
+    let known = a.store.find(f)
+    if !a.form.touched && known is .Some(k) {
+        f.color = k.color.clone()
+        f.read_only = k.read_only
+        f.remember = k.remember
+    }
     a.form.fields = f.clone()
     a.form.error = ""
     a.dialect = if sqlite { .Sqlite } else { .Postgres }
     a.current = f.clone()
-    let target = f.target(a.form.password)
-    a.session = Session.open(a.dialect, target, create)
+    a.current.host = strip_password(f.host)
+    let how = Access {
+        read_only: f.read_only && !create, password: a.form.password.clone(), account: f.place()
+        remember: !sqlite && f.remember, drop: !sqlite && !f.remember && known is .Some(k) && k.remember
+    }
+    a.session = Session.open(a.dialect, f.target(), create, how)
     if !a.session.is_open() { a.form.error = "Could not start the database driver."; return }
     a.job = .Some(.Connect)
     c.after(std.time.millis(POLL_MS), .Poll)
 }
 
-priv fn App.disconnect(mut a: App) needs { Native } {
+priv fn App.fill_form(mut a: App, s: Saved) {
+    a.form.fields = s.clone()
+    a.form.password = ""
+    a.form.touched = false
+    a.form.error = ""
+}
+
+/// Forgets a connection together with its tabs and its password.
+priv fn App.forget(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    if a.job is .Some(_) { return }
+    let s = a.store.saved.get_cloned(i) ?? return
+    let _ = try a.store.saved.remove(i)
+    a.persist()
+    if a.config != "" { let _ = keep_workspace(a.config, Workspace { kind: s.kind.clone(), place: s.place() }) }
+    if !s.remember { return }
+    a.session = Session.forget(s.place())
+    if !a.session.is_open() { a.form.error = "The saved password could not be deleted."; return }
+    a.job = .Some(.Forget)
+    c.after(std.time.millis(POLL_MS), .Poll)
+}
+
+priv fn App.disconnect(mut a: App) needs { Native, std.sys.Fs } {
+    a.save_tabs()
+    a.saved_tabs = .None
+    a.restoring = false
     a.session.close()
     a.connected = false
     a.job = .None
@@ -471,7 +533,7 @@ fn App.browse(mut a: App, dir: str) needs { std.sys.Fs } {
     a.form.entries = out
 }
 
-priv fn App.persist(a: App) needs { std.sys.Fs } {
+priv fn App.persist(a: App) needs { Native, std.sys.Fs } {
     if a.config != "" { let _ = a.store.save(a.config) }
 }
 
@@ -501,11 +563,55 @@ priv fn App.new_query(mut a: App, sql: str, mut c: ui.Cmds<Msg>) {
     c.focus(editor_id())
 }
 
-priv fn App.select_tab(mut a: App, id: u64, mut c: ui.Cmds<Msg>) {
+priv fn App.select_tab(mut a: App, id: u64, mut c: ui.Cmds<Msg>) needs { Native } {
     a.active = id
     a.menu = .None
     if a.active_index() is .Some(i) {
         c.focus(if a.tabs[i].kind is .Query { editor_id() } else { grid_id() })
+        // A table that was open in the last run is read when it is first looked at.
+        if a.tabs[i].kind is .Data && a.tabs[i].sets.len() == 0 && a.tabs[i].error == "" && !a.tabs[i].busy { a.load_page(i, true, mut c) }
+    }
+}
+
+/// Writes the open tabs down when they changed.
+pub fn App.save_tabs(mut a: App) needs { Native, std.sys.Fs } {
+    if !a.connected || a.restoring || a.config == "" || a.current.path == ":memory:" { return }
+    let now = a.workspace()
+    if a.saved_tabs is .Some(old) && old == now { return }
+    if keep_workspace(a.config, now) { a.saved_tabs = .Some(now) }
+}
+
+/// Opens the tabs of the last run. Queries are not run, and tables that are gone are left out.
+priv fn App.restore_tabs(mut a: App, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    if !a.restoring { return }
+    a.restoring = false
+    if a.config == "" { return }
+    let kept = Workspaces.load(a.config) ?? return
+    let place = a.current.place()
+    for w in kept.all {
+        if w.kind != a.current.kind || w.place != place { continue }
+        // A tab opened in the meantime stays in front.
+        let busy = a.tabs.len() > 0
+        let show: u64 = if busy { a.active } else { 0 }
+        for k in 0..w.tabs.len() {
+            let t = w.tabs[k].clone()
+            let id: u64 = 0
+            if t.kind == "query" {
+                let e = Editor.new(t.sql)
+                e.place(std.num.min(t.caret, t.sql.len()), false)
+                id = a.add_tab(Tab { id: 0, kind: .Query, title: t.title, editor: e })
+            } else {
+                for rel in a.schema {
+                    if rel.schema == t.schema && rel.name == t.name {
+                        id = a.add_tab(Tab { id: 0, kind: .Data, title: rel.title(), rel: rel.clone(), key: rel.row_key(a.dialect), kept: true, read_only: a.current.read_only })
+                        break
+                    }
+                }
+            }
+            if id > 0 && !busy && (show == 0 || k == w.active) { show = id }
+        }
+        if show > 0 { a.select_tab(show, mut c) }
+        return
     }
 }
 
@@ -518,11 +624,11 @@ priv fn App.drop_jobs(mut a: App, id: u64) needs { Native } {
     a.queue = a.queue.filter { q => !is_for(q.job, id) }
 }
 
-priv fn App.close_tab(mut a: App, id: u64) needs { Native } {
+priv fn App.close_tab(mut a: App, id: u64, mut c: ui.Cmds<Msg>) needs { Native } {
     let i = a.tab_index(id) ?? return
     a.drop_jobs(id)
     let _ = try a.tabs.remove(i)
-    if a.active == id && a.tabs.len() > 0 { a.active = a.tabs[std.num.min(i, a.tabs.len() - 1)].id }
+    if a.active == id && a.tabs.len() > 0 { a.select_tab(a.tabs[std.num.min(i, a.tabs.len() - 1)].id, mut c) }
 }
 
 /// Shows a table. It takes the place of a table nobody worked in, so looking through a database
@@ -541,7 +647,7 @@ priv fn App.open_table(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native }
         if !a.tabs[k].kept && !a.tabs[k].staged.is_dirty() { spare = .Some(k) }
     }
     let key = rel.row_key(a.dialect)
-    let fresh = Tab { id: 0, kind: .Data, title: rel.title(), rel, key }
+    let fresh = Tab { id: 0, kind: .Data, title: rel.title(), rel, key, read_only: a.current.read_only }
     let at = a.tabs.len()
     if spare is .Some(k) {
         // The new id keeps late results of the old table out.
@@ -690,10 +796,16 @@ priv fn App.run(mut a: App, all: bool, mut c: ui.Cmds<Msg>) needs { Native, std.
     let sql = a.tabs[i].editor.text[from..to].clone()
     if sql.trim() == "" { return }
     a.tabs[i].completion = .None
+    let writes = unfiltered_writes(sql)
+    if writes.len() > 0 { a.dialog = .WideWrite { tab: a.tabs[i].id, base: from, sql, writes } }
+    else { a.send(a.tabs[i].id, from, sql, mut c) }
+}
+
+priv fn App.send(mut a: App, tab: u64, base: u64, sql: str, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs, std.sys.Clock } {
     a.store.log(sql, a.current.title(), std.time.format_rfc3339(std.sys.Clock.wall()))
     a.persist()
     let request = Request { stmts: [Stmt { sql: sql.clone() }], max_rows: QUERY_ROWS }
-    a.enqueue(.Query { tab: a.tabs[i].id, base: from, sql }, request, mut c)
+    a.enqueue(.Query { tab, base, sql: sql.clone() }, request, mut c)
 }
 
 // ---- The grid ----
@@ -779,7 +891,7 @@ priv fn App.commit_cell(mut a: App, down: bool, mut c: ui.Cmds<Msg>) {
 priv fn App.add_row(mut a: App, rows: u64, mut c: ui.Cmds<Msg>) {
     let i = a.active_index() ?? return
     if !(a.tabs[i].kind is .Data) || a.tabs[i].sets.len() == 0 { return }
-    if a.tabs[i].key is .None { a.say(a.tabs[i].locked(0), .Info, mut c); return }
+    if a.tabs[i].key is .None || a.tabs[i].read_only { a.say(a.tabs[i].locked(0), .Info, mut c); return }
     a.tabs[i].staged.inserted += 1
     let n = a.tabs[i].rows()
     a.tabs[i].grid.row = n - 1

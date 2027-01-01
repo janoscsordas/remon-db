@@ -33,10 +33,15 @@ pub fn main() -> u8 {
         let scene_name = args[1].clone()
         a.store.light = scene_name.ends_with("-light")
         let name = scene_name.replace("-light", "")
-        if name == "postgres" { go(mut a, .Kind(.Postgres)); go(mut a, .FormPassword("secret")); a.form.error = "connection to server at \"localhost\" failed: Connection refused" }
+        if name == "options" {
+            a.store.saved = [remon.Saved { kind: "postgres", host: "db.example.com", port: "5432", user: "ann", database: "production", color: "red", read_only: true, remember: true }, remon.Saved { kind: "sqlite", path: "/home/ann/shop.db", color: "green" }]
+            go(mut a, .EditSaved(0))
+        }
+        else if name == "postgres" { go(mut a, .Kind(.Postgres)); go(mut a, .FormPassword("secret")); a.form.error = "connection to server at \"localhost\" failed: Connection refused" }
         else if name == "connect" { go(mut a, .Browse(remon.parent_dir(args[0]))) }
         else {
-            a.form.fields = remon.Saved { kind: "sqlite", path: args[0].clone() }
+            a.form.fields = remon.Saved { kind: "sqlite", path: args[0].clone(), color: if name == "marked" || name == "wide" { "red" } else { "" }, read_only: name == "marked" }
+            a.form.touched = true
             go(mut a, .Connect { create: false })
         }
         if name == "table" || name == "edits" || name == "menu" || name == "structure" || name == "editing" || name == "long" {
@@ -52,6 +57,8 @@ pub fn main() -> u8 {
         }
         if name == "editing" { grid(mut a, .Select { row: 4, col: 2 }); grid(mut a, .Edit) }
         if name == "long" { grid(mut a, .Select { row: 3, col: 6 }); grid(mut a, .Edit) }
+        if name == "marked" { go(mut a, .OpenTable(table(a, "orders"))) }
+        if name == "wide" { go(mut a, .NewQuery); typed(mut a, "DELETE FROM orders;\nUPDATE customers SET city = 'Osaka';"); go(mut a, .Run { all: true }) }
         if name == "preview" { go(mut a, .OpenTable(table(a, "orders"))) }
         if name == "busy" { go(mut a, .NewQuery); typed(mut a, "select * from orders"); a.tabs[0].busy = true; a.polls = 65 }
         if name == "menu" { go(mut a, .OpenMenu(.FilterOp)) }

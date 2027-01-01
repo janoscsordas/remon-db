@@ -1,0 +1,61 @@
+/// The open tabs of each database, kept between runs in `tabs.json`.
+namespace remon
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTab {
+    /// "query" or "table".
+    pub kind: str
+    pub title: str = ""
+    pub sql: str = ""
+    pub caret: u64 = 0
+    pub schema: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Workspace {
+    pub kind: str
+    /// `Saved.place` of the database.
+    pub place: str
+    pub active: u64 = 0
+    pub tabs: Vec<SavedTab> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Workspaces { pub all: Vec<Workspace> = [] }
+
+/// Like `Store.load`: `.None` must not be overwritten.
+pub fn Workspaces.load(dir: str) -> Option<Workspaces> needs { std.sys.Fs } {
+    let path = "$dir/tabs.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return .Some(Workspaces {}) }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    try { .Some(std.json.decode<Workspaces>(text)?) } catch {
+        _ => try { std.sys.Fs.rename(path, "$path.damaged")?; .Some(Workspaces {}) } catch { _ => .None }
+    }
+}
+
+/// Changes one database's tabs in the file; `tabs` empty removes it. The file is read again first,
+/// because another window may have written the tabs of another database.
+pub fn keep_workspace(dir: str, w: Workspace) -> bool needs { Native, std.sys.Fs } {
+    let old = Workspaces.load(dir) ?? return false
+    let next: Vec<Workspace> = []
+    if w.tabs.len() > 0 { next.push(w.clone()) }
+    for x in old.all { if x.kind != w.kind || x.place != w.place { next.push(x.clone()) } }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        write_private("$dir/tabs.json", std.json.encode<Workspaces>(Workspaces { all: next }))
+    } catch { _ => false }
+}
+
+pub fn App.workspace(a: App) -> Workspace {
+    let w = Workspace { kind: a.current.kind.clone(), place: a.current.place() }
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].id == a.active { w.active = i }
+        w.tabs.push(if a.tabs[i].kind is .Query {
+            SavedTab { kind: "query", title: a.tabs[i].title.clone(), sql: a.tabs[i].editor.text.clone(), caret: a.tabs[i].editor.caret }
+        } else {
+            SavedTab { kind: "table", title: a.tabs[i].title.clone(), schema: a.tabs[i].rel.schema.clone(), name: a.tabs[i].rel.name.clone() }
+        })
+    }
+    w
+}

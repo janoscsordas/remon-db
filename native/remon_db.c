@@ -1,4 +1,4 @@
-// Native database driver for remon-db: libsqlite3 and libpq behind six calls.
+// Native database driver for remon-db: libsqlite3, libpq and the keyring behind a few calls.
 //
 // Every request runs on its own worker thread, so the UI thread only submits, polls and copies.
 // A session runs one request at a time. Requests and results are flat little-endian buffers
@@ -11,6 +11,8 @@
 // where str is u32 length + UTF-8 bytes.
 
 #define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <libpq-fe.h>
 #include <pthread.h>
 #include <sqlite3.h>
@@ -20,8 +22,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
-enum { KIND_SQLITE = 0, KIND_SQLITE_CREATE = 1, KIND_POSTGRES = 2 };
+enum { KIND_SQLITE = 0, KIND_SQLITE_CREATE = 1, KIND_POSTGRES = 2, KIND_FORGET = 3, KIND_MASK = 15 };
+// Added to the kind. The keyring flags need an account.
+enum { OPEN_READ_ONLY = 16, OPEN_LOOKUP = 32, OPEN_REMEMBER = 64, OPEN_DROP = 128 };
 enum { TAG_NULL = 0, TAG_INT = 1, TAG_REAL = 2, TAG_TEXT = 3, TAG_BLOB = 4 };
 enum { FLAG_ATOMIC = 1 };
 #define MAX_RESULT_BYTES (512u * 1024u * 1024u)
@@ -32,8 +37,8 @@ typedef struct {
     pthread_mutex_t mu;
     bool running, done, abandoned;
     volatile bool cancelled;
-    uint32_t kind;
-    char *target;
+    uint32_t kind, flags;
+    char *target, *password, *account;
     uint8_t *req;
     size_t req_len;
     Buf out;
@@ -361,22 +366,157 @@ static int64_t pg_run(Session *s, const char *sql, const Param *ps, uint32_t np,
     return affected;
 }
 
+// ---- Passwords -------------------------------------------------------------------------------
+//
+// The system keyring through libsecret, which is loaded on first use so that remon also starts
+// without it. These calls can wait for the person to unlock the keyring, so only a worker makes them.
+
+typedef struct { uint32_t domain; int code; char *message; } GErr;
+typedef struct { const char *name; int type; } SecretAttr;
+// SecretSchema of libsecret-1, whose layout is part of its stable interface.
+typedef struct { const char *name; int flags; SecretAttr attributes[32]; int reserved; void *more[7]; } SecretSchema_;
+
+static const SecretSchema_ remon_schema = { .name = "remon-db.password", .attributes = { { "account", 0 } } };
+
+static struct {
+    char *(*lookup)(const void *, void *, GErr **, ...);
+    int (*store)(const void *, const char *, const char *, const char *, void *, GErr **, ...);
+    int (*clear)(const void *, void *, GErr **, ...);
+    void (*release)(char *);
+    void (*free_error)(GErr *);
+    bool ready;
+} secret;
+static pthread_once_t secret_once = PTHREAD_ONCE_INIT;
+
+static void secret_load(void) {
+    void *h = dlopen("libsecret-1.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    *(void **)&secret.lookup = dlsym(h, "secret_password_lookup_sync");
+    *(void **)&secret.store = dlsym(h, "secret_password_store_sync");
+    *(void **)&secret.clear = dlsym(h, "secret_password_clear_sync");
+    *(void **)&secret.release = dlsym(h, "secret_password_free");
+    *(void **)&secret.free_error = dlsym(h, "g_error_free"); // libsecret brings GLib with it
+    secret.ready = secret.lookup && secret.store && secret.clear && secret.release && secret.free_error;
+}
+
+static bool keyring_ready(char *note, size_t cap) {
+    pthread_once(&secret_once, secret_load);
+    if (!secret.ready) snprintf(note, cap, "The system keyring is not available: libsecret is not installed.");
+    return secret.ready;
+}
+
+static void keyring_error(GErr *e, char *note, size_t cap) {
+    snprintf(note, cap, "The system keyring is not available: %s", e->message ? e->message : "unknown error");
+    secret.free_error(e);
+}
+
+// The password kept for the account, or NULL with the reason in `note`.
+static char *keyring_find(const char *account, char *note, size_t cap) {
+    if (!keyring_ready(note, cap)) return NULL;
+    GErr *e = NULL;
+    char *got = secret.lookup(&remon_schema, NULL, &e, "account", account, NULL);
+    if (e) keyring_error(e, note, cap);
+    else if (!got) snprintf(note, cap, "The system keyring has no password for this connection.");
+    char *out = got ? strdup(got) : NULL;
+    if (got) secret.release(got);
+    return out;
+}
+
+static void keyring_keep(const char *account, const char *password, char *note, size_t cap) {
+    if (!keyring_ready(note, cap)) return;
+    GErr *e = NULL;
+    char label[300];
+    snprintf(label, sizeof label, "remon: %s", account);
+    secret.store(&remon_schema, "default", label, password, NULL, &e, "account", account, NULL);
+    if (e) keyring_error(e, note, cap);
+}
+
+static void keyring_drop(const char *account, char *note, size_t cap) {
+    if (!keyring_ready(note, cap)) return;
+    GErr *e = NULL;
+    secret.clear(&remon_schema, NULL, &e, "account", account, NULL); // false only means there was none
+    if (e) keyring_error(e, note, cap);
+}
+
 // ---- Sessions --------------------------------------------------------------------------------
 
 static void pg_quiet(void *arg, const PGresult *r) { (void)arg; (void)r; }
 
-static void do_connect(Session *s, Fail *f) {
-    if (s->kind == KIND_POSTGRES) {
-        const char *keys[] = { "connect_timeout", "client_encoding", "application_name", "dbname", NULL };
-        const char *vals[] = { "10", "UTF8", "remon-db", s->target, NULL };
-        s->pg = PQconnectdbParams(keys, vals, 1);
-        if (PQstatus(s->pg) != CONNECTION_OK) { fail_with(f, PQerrorMessage(s->pg)); return; }
-        PQsetNoticeReceiver(s->pg, pg_quiet, NULL);
-        s->pg_cancel = PQgetCancel(s->pg);
+static void wipe(char *p) {
+    if (!p) return;
+    explicit_bzero(p, strlen(p));
+    free(p);
+}
+
+// The password inside a connection string, or NULL.
+static char *target_password(const char *target) {
+    PQconninfoOption *all = PQconninfoParse(target, NULL);
+    char *out = NULL;
+    for (PQconninfoOption *o = all; o && o->keyword; o++)
+        if (!strcmp(o->keyword, "password") && o->val && *o->val) out = strdup(o->val);
+    PQconninfoFree(all);
+    return out;
+}
+
+// One text value as the result of connecting: what the keyring has to say.
+static void put_note(Session *s, const char *text, uint32_t *nsets) {
+    Set set = set_begin(&s->out, true);
+    put_u32(&s->out, 1);
+    put_str(&s->out, "keyring", 7);
+    set.rows_at = s->out.len;
+    put_u32(&s->out, 0);
+    put_u8(&s->out, TAG_TEXT);
+    put_str(&s->out, text, strlen(text));
+    set.rows = 1;
+    set_end(&s->out, &set, 0, false);
+    (*nsets)++;
+}
+
+static void pg_connect(Session *s, Fail *f, uint32_t *nsets) {
+    char note[256] = "";
+    char *password = s->password && *s->password ? strdup(s->password) : target_password(s->target);
+    bool typed = password != NULL;
+    if (!typed && (s->flags & OPEN_LOOKUP)) password = keyring_find(s->account, note, sizeof note);
+    // Later keywords win over the ones inside dbname, and empty ones are ignored.
+    const char *keys[] = { "connect_timeout", "client_encoding", "application_name", "dbname", "password", NULL };
+    const char *vals[] = { "10", "UTF8", "remon-db", s->target, password, NULL };
+    s->pg = PQconnectdbParams(keys, vals, 1);
+    if (PQstatus(s->pg) != CONNECTION_OK) {
+        fail_with(f, PQerrorMessage(s->pg));
+        if (note[0]) put_note(s, note, nsets);
+        wipe(password);
         return;
     }
+    PQsetNoticeReceiver(s->pg, pg_quiet, NULL);
+    if (s->flags & OPEN_READ_ONLY) {
+        PGresult *r = PQexec(s->pg, "SET default_transaction_read_only = on");
+        if (PQresultStatus(r) != PGRES_COMMAND_OK) fail_with(f, PQerrorMessage(s->pg));
+        PQclear(r);
+    }
+    note[0] = 0;
+    pthread_mutex_lock(&s->mu);
+    bool gone = s->abandoned;
+    pthread_mutex_unlock(&s->mu);
+    if (!f->failed && !gone) {
+        if ((s->flags & OPEN_REMEMBER) && typed) keyring_keep(s->account, password, note, sizeof note);
+        if (s->flags & OPEN_DROP) keyring_drop(s->account, note, sizeof note);
+    }
+    if (note[0]) put_note(s, note, nsets);
+    wipe(password);
+    s->pg_cancel = PQgetCancel(s->pg);
+}
+
+static void do_connect(Session *s, Fail *f, uint32_t *nsets) {
+    if (s->kind == KIND_FORGET) {
+        char note[256] = "";
+        keyring_drop(s->account, note, sizeof note);
+        if (note[0]) fail_with(f, note);
+        return;
+    }
+    if (s->kind == KIND_POSTGRES) { pg_connect(s, f, nsets); return; }
     // Without CREATE a mistyped path is an error, not a new empty file.
-    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (s->kind == KIND_SQLITE_CREATE ? SQLITE_OPEN_CREATE : 0);
+    int flags = SQLITE_OPEN_FULLMUTEX | (s->flags & OPEN_READ_ONLY ? SQLITE_OPEN_READONLY
+        : SQLITE_OPEN_READWRITE | (s->kind == KIND_SQLITE_CREATE ? SQLITE_OPEN_CREATE : 0));
     int rc = sqlite3_open_v2(s->target, &s->lite, flags, NULL);
     if (rc == SQLITE_OK) {
         sqlite3_busy_timeout(s->lite, 5000);
@@ -449,7 +589,9 @@ static void session_free(Session *s) {
     if (s->pg) PQfinish(s->pg);
     if (s->lite) sqlite3_close_v2(s->lite);
     pthread_mutex_destroy(&s->mu);
-    free(s->target);
+    wipe(s->target);
+    wipe(s->password);
+    free(s->account);
     free(s->req);
     free(s->out.p);
     free(s);
@@ -468,7 +610,7 @@ static void *worker(void *arg) {
     put_i64(&s->out, 0);          // micros
     put_u32(&s->out, 0);          // nsets
     uint32_t nsets = 0;
-    if (s->req) nsets = do_request(s, &f); else do_connect(s, &f);
+    if (s->req) nsets = do_request(s, &f); else do_connect(s, &f, &nsets);
     clock_gettime(CLOCK_MONOTONIC, &b);
     if (s->out.failed) {
         free(s->out.p);
@@ -515,17 +657,27 @@ static bool start(Session *s) {
     return rc == 0;
 }
 
-// Starts connecting and returns a session, or 0. The outcome arrives through remon_db_poll.
-uint64_t remon_db_open(uint32_t kind, const uint8_t *target, size_t n) {
+static char *copy_text(const uint8_t *p, size_t n) {
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    if (n) memcpy(out, p, n);
+    out[n] = 0;
+    return out;
+}
+
+// Starts connecting and returns a session, or 0. The outcome arrives through remon_db_poll, with
+// one text value when the keyring could not do what the flags asked. `account` names the password.
+uint64_t remon_db_open(uint32_t kind, const uint8_t *target, size_t n, const uint8_t *password, size_t np,
+                       const uint8_t *account, size_t na) {
     Session *s = calloc(1, sizeof *s);
     if (!s) return 0;
     pthread_mutex_init(&s->mu, NULL);
-    s->kind = kind;
-    s->target = malloc(n + 1);
-    if (!s->target) { session_free(s); return 0; }
-    if (n) memcpy(s->target, target, n);
-    s->target[n] = 0;
-    if (!start(s)) { session_free(s); return 0; }
+    s->kind = kind & KIND_MASK;
+    s->flags = kind & ~(uint32_t)KIND_MASK;
+    s->target = copy_text(target, n);
+    s->password = copy_text(password, np);
+    s->account = copy_text(account, na);
+    if (!s->target || !s->password || !s->account || !start(s)) { session_free(s); return 0; }
     return (uint64_t)(uintptr_t)s;
 }
 
@@ -590,4 +742,29 @@ void remon_db_close(uint64_t h) {
     if (running) s->abandoned = true;
     pthread_mutex_unlock(&s->mu);
     if (!running) session_free(s);
+}
+
+// ---- Files -----------------------------------------------------------------------------------
+
+// Replaces a file in one step, readable only by this user. 1 when it is written.
+int32_t remon_db_write_private(const uint8_t *path, size_t path_len, const uint8_t *data, size_t n) {
+    char *to = copy_text(path, path_len);
+    char *real = to ? realpath(to, NULL) : NULL; // a linked settings file stays a link
+    if (real) { free(to); to = real; }
+    size_t cap = to ? strlen(to) + 8 : 0;
+    char *tmp = to ? malloc(cap) : NULL;
+    if (!tmp) { free(to); return 0; }
+    snprintf(tmp, cap, "%s.XXXXXX", to);
+    int fd = mkstemp(tmp); // created with mode 0600
+    bool ok = fd >= 0;
+    for (size_t at = 0; ok && at < n;) {
+        ssize_t got = write(fd, data + at, n - at);
+        if (got <= 0) ok = false; else at += (size_t)got;
+    }
+    if (fd >= 0) { ok = ok && fsync(fd) == 0; ok = close(fd) == 0 && ok; }
+    ok = ok && rename(tmp, to) == 0;
+    if (!ok && fd >= 0) unlink(tmp);
+    free(to);
+    free(tmp);
+    return ok;
 }

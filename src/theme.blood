@@ -72,6 +72,17 @@ pub fn Palette.lemon(p: Palette) -> Palette {
     }
 }
 
+/// The colours a connection can be marked with.
+pub const MARKS: [str; 5] = ["red", "orange", "green", "blue", "violet"]
+
+pub fn mark_color(name: str) -> Option<ui.Color> {
+    match name {
+        "red" => .Some(rgb(0xdb4437)), "orange" => .Some(rgb(0xf08a24)), "green" => .Some(rgb(0x45a862))
+        "blue" => .Some(rgb(0x3f86e0)), "violet" => .Some(rgb(0x9566d6))
+        _ => .None
+    }
+}
+
 // Type. `load_fonts` fills these slots; a family that is not installed leaves the system's own.
 pub const SANS: u8 = 16
 pub const SANS_MEDIUM: u8 = 17
@@ -141,6 +152,19 @@ pub fn field_style(mut v: ui.View<Msg>, p: Palette, mono: bool, empty: bool) -> 
         pressed_border: .Some(p.accent_ink), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent_ink)
         font: ui.Font.sized(12.5, if mono { MONO } else { SANS })
     })
+}
+
+/// A tick box with its label.
+pub fn tick_box(mut v: ui.View<Msg>, p: Palette, key: str, label: str, on: bool, move msg: Msg) {
+    let edge = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(if on { p.accent_ink } else { p.faint }), bg: .Some(if on { p.accent_ink } else { ui.Color.clear() }) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label("$label, ${if on { "on" } else { "off" }}")
+        v.row("box", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: edge }) { mut v =>
+            if on { draw_icon(mut v, "i", Icon.Check, p.bg, 12.0) }
+        }
+        v.text_box("l", label, .Hug, .Hug, ink(mut v, p.text, 12.5))
+    }
 }
 
 /// One of a few views to choose between, for use inside `segments`.

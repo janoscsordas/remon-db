@@ -18,6 +18,10 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
             v.col("veil", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v => v.on_click(.OpenMenu(.None)) }
         }
         if a.connected { draw_main(mut v, p, a, w, h) } else { draw_connect(mut v, p, a, w, h) }
+        if a.connected && mark_color(a.current.color) is .Some(c) {
+            // Across the whole window, so that one look tells which database this is.
+            v.rect("mark", ui.Box { h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(c) }) })
+        }
         draw_dialog(mut v, p, a, w, h)
         draw_toast(mut v, p, a, h)
         v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
@@ -70,7 +74,7 @@ priv fn draw_side(mut v: ui.View<Msg>, p: Palette, page: Palette, a: App) {
             draw_mark(mut v, p, "mark", 28.0)
             v.col("names", ui.Box { gap: 2.0 }) { mut v =>
                 v.text_box("title", a.current.title(), .Fill, .Fixed { pt: 17.0 }, ink(mut v, p.text, 14.0, SANS_SEMIBOLD))
-                v.text("kind", if a.dialect is .Sqlite { "SQLite" } else { "PostgreSQL" }, ink(mut v, p.faint, 11.5))
+                v.text("kind", "${if a.dialect is .Sqlite { "SQLite" } else { "PostgreSQL" }}${if a.current.read_only { ", read only" } else { "" }}", ink(mut v, p.faint, 11.5))
             }
             icon_push(mut v, p, "reload", Icon.Refresh, "Refresh", p.muted, .Refresh)
         }
@@ -453,7 +457,8 @@ priv fn draw_status(mut v: ui.View<Msg>, page: Palette, a: App) {
             let t = view_tab(a, i)
             let n = if t.shown < t.sets.len() { t.sets[t.shown].rows } else { 0 }
             if t.kind is .Data && t.view is .Rows {
-                if t.key is .None {
+                if t.read_only { v.text_box("ro", "  This connection is read only", .Hug, .Hug, ink(mut v, p.faint, 12.0)) }
+                else if t.key is .None {
                     v.text_box("ro", if t.rel.kind is .View { "  Views are read only" } else { "  Read only, because this table has no primary key" }, .Hug, .Hug, ink(mut v, p.faint, 12.0))
                 } else {
                     push(mut v, p, "add", "Add row", .Quiet, false, .AddRow { rows: grid_rows(v.height() - TABS_H - STATUS_H - TOOLS_H) })
@@ -532,6 +537,19 @@ priv fn draw_dialog(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
             match a.dialog.clone() {
                 .CloseTab(_) => draw_question(mut v, p, "Close without saving?", "This tab has changes that are not saved. Closing it discards them.", "Discard and close")
                 .Disconnect => draw_question(mut v, p, "Disconnect?", "Changes that are not saved are lost, and an open transaction is rolled back.", "Disconnect")
+                .WideWrite { writes, .. } => {
+                    v.text("t", "Run without a WHERE?", ink(mut v, p.text, 15.0, SANS_SEMIBOLD))
+                    for i in 0..std.num.min(writes.len(), 6) {
+                        let what = if writes[i].table == "" { "a table" } else { char_slice(writes[i].table, 0, 60) }
+                        v.row_ix(i, ui.Box {}) { mut v => v.text("w", "This ${if writes[i].deletes { "deletes" } else { "changes" }} every row in $what.", ink(mut v, p.text, 13.0)) }
+                    }
+                    if writes.len() > 6 { v.text("more", "And ${writes.len() - 6} more.", ink(mut v, p.muted, 13.0)) }
+                    v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+                        v.space()
+                        push(mut v, p, "no", "Cancel", .Quiet, false, .Dismiss)
+                        push(mut v, p, "yes", "Run anyway", .Danger, false, .Confirm)
+                    }
+                }
                 .Export { format, path } => {
                     v.text("t", "Export as ${if format is .Csv { "CSV" } else { "JSON" }}", ink(mut v, p.text, 15.0, SANS_SEMIBOLD))
                     v.field("path", "File", path, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: field_style(mut v, p, true, false) }, { move s => .ExportPath(s) })

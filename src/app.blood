@@ -51,6 +51,8 @@ pub struct Tab {
     // Data tabs
     /// Someone worked in this tab, so opening another table must not replace it.
     pub kept: bool = false
+    /// The whole connection is read only.
+    pub read_only: bool = false
     pub rel: Relation = Relation { schema: "", name: "" }
     pub key: RowKey = .None
     pub page: Page = Page {}
@@ -67,6 +69,8 @@ pub struct Tab {
 @derive(Eq, Show)
 pub enum Job {
     Connect
+    /// Deleting a password from the keyring.
+    Forget
     Schema { views: bool }
     Page(u64)
     Count(u64)
@@ -88,6 +92,8 @@ pub enum Dialog {
     Export { format: Format, path: str }
     /// Editing a value that does not fit on one line, in `App.cell_editor`.
     Cell
+    /// SQL that changes every row of a table, held until someone agrees.
+    WideWrite { tab: u64, base: u64, sql: str, writes: Vec<WideWrite> }
 }
 
 @derive(Copy, Eq, Show)
@@ -99,6 +105,8 @@ pub struct Toast { pub text: str, pub tone: Tone, pub seq: u64 }
 pub struct Form {
     pub fields: Saved = Saved { kind: "sqlite", host: "localhost", port: "5432", user: "postgres" }
     pub password: str = ""
+    /// Someone chose the colour or a switch, so those of the saved connection no longer apply.
+    pub touched: bool = false
     pub error: str = ""
     pub dir: str = ""
     pub entries: Vec<Entry> = []
@@ -141,6 +149,11 @@ pub struct App {
     pub toast_seq: u64 = 0
     /// Text for the system clipboard, taken by the window loop after each update.
     pub clip: Option<str> = .None
+
+    /// The tabs of the last run are not open yet, so the ones on screen must not replace them.
+    pub restoring: bool = false
+    pub save_waiting: bool = false
+    pub saved_tabs: Option<Workspace> = .None
 }
 
 /// What the SQL editor can be told to do. `lines` and `cols` are the size of its view.
@@ -180,8 +193,14 @@ pub enum Msg {
     FormUser(str)
     FormDatabase(str)
     FormPassword(str)
+    FormColor(str)
+    FormReadOnly
+    FormRemember
     Connect { create: bool }
+    StopConnecting
     OpenSaved(u64)
+    /// Fills the form in without connecting.
+    EditSaved(u64)
     Forget(u64)
     Browse(str)
     PickFile(str)
@@ -246,6 +265,7 @@ pub enum Msg {
     Rollback
     Theme
     Inspector
+    SaveTabs
     Quit
 }
 
@@ -284,6 +304,7 @@ pub fn Tab.value(t: Tab, row: u64, col: u64) -> Option<Cell> {
 /// Why the selected cell cannot be edited, or "".
 pub fn Tab.locked(t: Tab, col: u64) -> str {
     if !(t.kind is .Data) { return "Query results are read only. Open the table to edit it." }
+    if t.read_only { return "This connection is read only." }
     if t.rel.kind is .View { return "Views are read only." }
     if t.key is .None { return "This table has no primary key, so its rows cannot be edited safely." }
     if col >= t.col_count() { return "Nothing is selected." }

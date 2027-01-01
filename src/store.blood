@@ -10,6 +10,11 @@ pub struct Saved {
     pub port: str = ""
     pub user: str = ""
     pub database: str = ""
+    /// One of `MARKS`, or "".
+    pub color: str = ""
+    pub read_only: bool = false
+    /// The password is in the system keyring.
+    pub remember: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -41,17 +46,29 @@ pub fn file_name(path: str) -> str {
     parts.get_cloned(parts.len() - 1) ?? path.clone()
 }
 
-/// A connection URL without its password.
+/// A connection URL without its password, wherever it stands. Other text stays as it is.
 pub fn strip_password(url: str) -> str {
     let scheme = url.find("://") ?? return url.clone()
+    let out = url.clone()
     let rest = url[scheme + 3..].clone()
     let slash = rest.find("/") ?? rest.len()
-    let at = rest[..slash].clone().find("@") ?? return url.clone()
-    let colon = rest[..at].clone().find(":") ?? return url.clone()
-    let out = url[..scheme + 3].clone()
-    out.push(rest[..colon])
-    out.push(rest[at..])
-    out
+    let at = rest[..slash].clone().find("@") ?? 0
+    let colon = rest[..at].clone().find(":") ?? at
+    if colon < at { out = "${url[..scheme + 3]}${rest[..colon]}${rest[at..]}" }
+    let ask = out.find("?") ?? return out
+    let kept = ""
+    for part in out[ask + 1..].clone().split("&") {
+        if !part.starts_with("password=") && !part.starts_with("sslpassword=") { kept = "$kept${if kept == "" { "?" } else { "&" }}$part" }
+    }
+    "${out[..ask]}$kept"
+}
+
+/// Names the database itself, whatever the connection's other settings are. Passwords and open
+/// tabs are kept under it.
+pub fn Saved.place(s: Saved) -> str {
+    if s.kind == "sqlite" { return s.path.clone() }
+    if s.host.contains("://") { return strip_password(s.host) }
+    "${s.user}@${s.host}:${s.port}/${s.database}"
 }
 
 /// One `key='value'` of a libpq connection string.
@@ -60,14 +77,13 @@ priv fn conn_part(key: str, value: str) -> str {
     "$key='${value.replace("\\", "\\\\").replace("'", "\\'")}' "
 }
 
-pub fn Saved.target(s: Saved, password: str) -> str {
+pub fn Saved.target(s: Saved) -> str {
     if s.kind == "sqlite" { return s.path.clone() }
     if s.host.contains("://") { return s.host.clone() }
     let out = conn_part("host", s.host)
     out.push(conn_part("port", s.port))
     out.push(conn_part("user", s.user))
     out.push(conn_part("dbname", s.database))
-    out.push(conn_part("password", password))
     out
 }
 
@@ -76,8 +92,24 @@ pub fn Store.remember(mut st: Store, s: Saved) {
     let clean = s.clone()
     clean.host = strip_password(s.host)
     let next: Vec<Saved> = [clean.clone()]
-    for old in st.saved { if old != clean { next.push(old.clone()) } }
+    for old in st.saved { if old.kind != clean.kind || old.place() != clean.place() { next.push(old.clone()) } }
     st.saved = next
+}
+
+/// The saved connection to the same database.
+pub fn Store.find(st: Store, s: Saved) -> Option<Saved> {
+    for old in st.saved { if old.kind == s.kind && old.place() == s.place() { return .Some(old.clone()) } }
+    .None
+}
+
+/// Removes passwords that version 0.1.0 wrote into the history. True when there were any.
+pub fn Store.clean(mut st: Store) -> bool {
+    let found = false
+    for i in 0..st.history.len() {
+        let safe = strip_password(st.history[i].connection)
+        if safe != st.history[i].connection { st.history[i].connection = safe; found = true }
+    }
+    found
 }
 
 pub fn Store.log(mut st: Store, sql: str, connection: str, at: str) {
@@ -107,10 +139,9 @@ pub fn Store.load(dir: str) -> Option<Store> needs { std.sys.Fs } {
     }
 }
 
-pub fn Store.save(st: Store, dir: str) -> bool needs { std.sys.Fs } {
+pub fn Store.save(st: Store, dir: str) -> bool needs { Native, std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(dir)?
-        std.sys.write_text("$dir/state.json", std.json.encode<Store>(st))?
-        true
+        write_private("$dir/state.json", std.json.encode<Store>(st))
     } catch { _ => false }
 }

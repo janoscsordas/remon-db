@@ -164,3 +164,76 @@ pub fn changes_schema(s: str) -> bool {
     }
     false
 }
+
+/// An UPDATE or DELETE that touches every row, because it has no WHERE.
+@derive(Eq, Show)
+pub struct WideWrite { pub deletes: bool, pub table: str }
+
+/// The writes without a WHERE in a script, including those inside WITH.
+pub fn unfiltered_writes(s: str) -> Vec<WideWrite> {
+    let out: Vec<WideWrite> = []
+    // What the walk knows about the write being read at each depth of parentheses.
+    let open: Vec<(u64, WideWrite)> = []
+    let depth: u64 = 0
+    let before = ""
+    let first = ""
+    let analyzed = false
+    let naming = false
+    // Inside BEGIN ... END of a CREATE, whose semicolons do not end it.
+    let body: u64 = 0
+    for t in spans(s) {
+        if t.kind is .Space | .Comment { continue }
+        let w = if t.kind is .Quoted { s[t.from..t.to].clone() } else { word_at(s, t) }
+        if naming {
+            // The name ends at the first token that cannot continue it.
+            let n = open.len() - 1
+            let (d, write) = open[n].clone()
+            let skip = write.table == "" && t.kind is .Keyword && (w == "from" || w == "only" || w == "or" || w == "replace" || w == "ignore" || w == "rollback" || w == "abort" || w == "fail")
+            let joins = write.table == "" || write.table.ends_with(".") || w == "."
+            if skip { before = w; continue }
+            if joins && w != ";" && w != "(" && w != ")" {
+                write.table = "${write.table}${s[t.from..t.to]}"
+                open[n] = (d, write)
+                before = w
+                continue
+            }
+            naming = false
+        }
+        if w == ";" && body == 0 {
+            for x in open { out.push(x.1.clone()) }
+            open = []
+            depth = 0
+            before = ""
+            first = ""
+            analyzed = false
+            continue
+        }
+        if first == "" { first = w.clone() }
+        if first == "create" && (w == "begin" || (w == "case" && body > 0)) { body += 1 }
+        if w == "end" && body > 0 { body -= 1 }
+        if w == "(" { depth += 1 }
+        else if w == ")" {
+            if open.len() > 0 && open[open.len() - 1].0 == depth { out.push(open[open.len() - 1].1.clone()); open = drop_last(open) }
+            if depth > 0 { depth -= 1 }
+        }
+        else if w == "where" {
+            if open.len() > 0 && open[open.len() - 1].0 == depth { open = drop_last(open) }
+        }
+        else if w == "analyze" || w == "analyse" { analyzed = true }
+        else if w == "update" || w == "delete" {
+            // Elsewhere these words belong to FOR UPDATE, ON DELETE, GRANT and the like.
+            let starts = before == "" || before == "(" || before == ")" || before == "analyze" || before == "analyse" || before == "verbose"
+            let runs = first != "create" && (first != "explain" || analyzed)
+            if t.kind is .Keyword && starts && runs { open.push((depth, WideWrite { deletes: w == "delete", table: "" })); naming = true }
+        }
+        before = w
+    }
+    for x in open { out.push(x.1.clone()) }
+    out
+}
+
+priv fn drop_last(v: Vec<(u64, WideWrite)>) -> Vec<(u64, WideWrite)> {
+    let out: Vec<(u64, WideWrite)> = []
+    for i in 0..v.len() - 1 { out.push(v[i].clone()) }
+    out
+}

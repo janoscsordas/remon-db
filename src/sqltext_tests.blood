@@ -45,3 +45,32 @@ test "identifiers and patterns are quoted" {
     assert quote_ident("a\"b") == "\"a\"\"b\""
     assert like_escape("50%_\\") == "50\\%\\_\\\\"
 }
+
+fn wide(s: str) -> str {
+    let out = ""
+    for w in unfiltered_writes(s) { out = "$out${if w.deletes { "-" } else { "~" }}${w.table} " }
+    out.trim().clone()
+}
+
+test "writes without a WHERE are found" {
+    assert wide("DELETE FROM orders") == "-orders"
+    assert wide("update only public.\"Order Items\" set a = 1; select 1") == "~public.\"Order Items\""
+    assert wide("UPDATE t SET a = (SELECT b FROM u WHERE u.id = 1)") == "~t"
+    assert wide("WITH old AS (SELECT 1 WHERE true) DELETE FROM t") == "-t"
+    assert wide("WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone WHERE a = 1") == "-t"
+    assert wide("EXPLAIN ANALYZE DELETE FROM t") == "-t"
+    assert wide("/* where */ delete from t -- where\n") == "-t"
+    assert wide("delete from a; delete from b where x; update c set y = 1") == "-a ~c"
+}
+
+test "other uses of UPDATE and DELETE are left alone" {
+    assert wide("DELETE FROM t WHERE id = 1") == ""
+    assert wide("UPDATE t SET a = (SELECT 1) WHERE id = 1") == ""
+    assert wide("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 2") == ""
+    assert wide("SELECT * FROM t FOR UPDATE") == ""
+    assert wide("CREATE TABLE t(a INT REFERENCES u(id) ON DELETE CASCADE ON UPDATE CASCADE)") == ""
+    assert wide("CREATE TRIGGER x AFTER UPDATE ON t BEGIN UPDATE u SET a = CASE WHEN b THEN 1 END; DELETE FROM v; END; DELETE FROM w") == "-w"
+    assert wide("GRANT SELECT, UPDATE, DELETE ON t TO ann") == ""
+    assert wide("EXPLAIN DELETE FROM t") == ""
+    assert wide("SELECT 'delete from t'") == ""
+}
