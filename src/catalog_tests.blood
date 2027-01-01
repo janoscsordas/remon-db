@@ -91,3 +91,72 @@ INSERT INTO "remon people"(id, name) VALUES (1, 'Ada'), (2, 'Bo'), (12, 'Lin');
         assert wait(s).error.contains("cancel")
     }
 }
+
+fn links(s: Session, dialect: Dialect, script: str, schema_name: str) -> Vec<Relation> needs { Native, std.sys.Clock } {
+    assert wait(s).error == ""
+    assert run(s, Request.sql(script)).error == ""
+    let rels = read_schema(run(s, schema_request(dialect, true)).sets[0]).filter { r => r.schema == schema_name }
+    let reply = run(s, links_request(dialect))
+    assert reply.error == ""
+    read_links(mut rels, reply.sets[0])
+    rels
+}
+
+fn links_from(all: Vec<Relation>, name: str) -> Vec<Link> {
+    for r in all { if r.name == name { return r.links.clone() } }
+    []
+}
+
+test "foreign keys are read from SQLite" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, ":memory:", true)
+        defer s.close()
+        let all = links(s, .Sqlite, """
+CREATE TABLE Shop(Id INTEGER PRIMARY KEY);
+CREATE TABLE slot(shop INTEGER REFERENCES shop, n INTEGER, PRIMARY KEY (shop, n));
+CREATE TABLE visit(SHOP INTEGER REFERENCES shop(id), n INTEGER, lost INTEGER REFERENCES nowhere(id), FOREIGN KEY (shop, n) REFERENCES slot);
+""", "main")
+        // Names come back as the tables spell them, and a missing column is the primary key.
+        assert links_from(all, "slot") == [Link { columns: ["shop"], schema: "main", table: "Shop", to: ["Id"] }]
+        let visit = links_from(all, "visit")
+        assert visit.len() == 2
+        for r in all {
+            if r.name != "visit" { continue }
+            assert r.link_of("lost") is .None
+            let .Some(one) = r.link_of("SHOP") else { assert false; return }
+            assert r.links[one].table == "Shop"
+            let .Some(two) = r.link_of("n") else { assert false; return }
+            assert r.links[two] == Link { columns: ["SHOP", "n"], schema: "main", table: "slot", to: ["shop", "n"] }
+        }
+    }
+}
+
+test "foreign keys are read from PostgreSQL" {
+    provide { Native, std.sys.Host } {
+        let .Some(target) = std.sys.Env.var("REMON_TEST_PG") else { return }
+        let s = Session.open(.Postgres, target, false)
+        defer s.close()
+        let all = links(s, .Postgres, """
+DROP SCHEMA IF EXISTS remon_keys CASCADE; CREATE SCHEMA remon_keys; SET search_path = remon_keys;
+CREATE TABLE slot(shop int, n int, PRIMARY KEY (n, shop)) PARTITION BY LIST (shop);
+CREATE TABLE slot_1 PARTITION OF slot FOR VALUES IN (1);
+CREATE TABLE visit(id int PRIMARY KEY, before int REFERENCES visit, s int, k int, FOREIGN KEY (s, k) REFERENCES slot(shop, n));
+""", "remon_keys")
+        assert links_from(all, "visit") == [
+            Link { columns: ["before"], schema: "remon_keys", table: "visit", to: ["id"] },
+            Link { columns: ["s", "k"], schema: "remon_keys", table: "slot", to: ["shop", "n"] },
+        ]
+        // A condition made for two columns works there too.
+        assert run(s, Request.sql("INSERT INTO slot VALUES (1, 7), (1, 8)")).error == ""
+        for r in all {
+            if r.name != "slot" { continue }
+            let f: Filter = .Sql(match_sql(.Postgres, ["shop", "n"], [Cell.of_int(1), Cell.of_int(8)]))
+            assert run(s, count_request(r, .Postgres, f)).sets[0].text(0, 0) == "1"
+        }
+        assert run(s, Request.sql("DROP SCHEMA remon_keys CASCADE")).error == ""
+    }
+}
+
+test "conditions quote their values" {
+    assert match_sql(.Sqlite, ["a\"b", "n"], [Cell.of_text("it's"), Cell.of_int(3)]) == "\"a\"\"b\" = 'it''s' AND \"n\" = 3"
+}

@@ -4,6 +4,8 @@ namespace remon
 
 pub const HEAD_H: f32 = 30.0
 priv const NUM_W: f32 = 54.0
+/// The end of a cell that holds the arrow of a foreign key.
+pub const JUMP_W: f32 = 22.0
 
 /// How many whole rows fit in a grid of height `h`.
 pub fn grid_rows(h: f32) -> u64 { (std.num.max(h - HEAD_H, 0.0) / ROW_H).to_u64() }
@@ -22,8 +24,12 @@ priv fn grid_reply(move ev: ui.InputEvent, t: Tab, rows: u64, width: f32) -> ui.
             let col = t.grid.left
             while col + 1 < t.col_count() && col < t.grid.widths.len() && ev.x >= x + t.grid.widths[col] { x += t.grid.widths[col]; col += 1 }
             if ev.x < NUM_W { col = t.grid.col }
-            // The first click of a double click has already selected the cell.
-            send(rows, width, if clicks == 2 && ev.x >= NUM_W { .Edit } else { .Select { row, col } })
+            let jumps = ev.x >= NUM_W && col < t.grid.widths.len() && ev.x >= x + t.grid.widths[col] - JUMP_W && ev.x < x + t.grid.widths[col]
+            if jumps && !mods.shift && t.link_of(col) is .Some(k) && t.link_values(k, row) is .Some(_) { return .Send(.FollowAt { row, col }) }
+            // The first click of a double click has already selected the cell. When it has not, it
+            // followed a link, and the second click landed on another table.
+            let again = clicks == 2 && ev.x >= NUM_W && t.grid.row == row && t.grid.col == col
+            send(rows, width, if again { .Edit } else { .Select { row, col } })
         }
         .Wheel { dx, dy, .. } => send(rows, width, if mods.shift && dx == 0.0 { .Wheel { dx: dy, dy: 0.0 } } else { .Wheel { dx, dy } })
         .Text { text } => if mods.cmd || mods.opt { .Pass } else { send(rows, width, .Replace(text.clone())) }
@@ -82,6 +88,9 @@ pub fn draw_grid(mut v: ui.View<Msg>, p: Palette, t: Tab, w: f32, h: f32) {
     let null = v.style(ui.Style { color: .Some(p.faint), font: ui.Font.sized(10.5, MONO), ..base })
     let gone = v.style(ui.Style { color: .Some(p.bad), ..base })
 
+    let links: Vec<Option<u64>> = []
+    for c in left..left + cols { links.push(t.link_of(c)) }
+
     v.col("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
         v.row("head", ui.Box { h: .Fixed { pt: HEAD_H - 1.0 }, style: head }) { mut v =>
             v.spacer("n", .Fixed { pt: NUM_W }, .Fill)
@@ -113,7 +122,14 @@ pub fn draw_grid(mut v: ui.View<Msg>, p: Palette, t: Tab, w: f32, h: f32) {
                                 v.row_ix(c, ui.Box { w: cw, h: .Fill, style: frame }) { mut v =>
                                     if t.value(row, c) is .Some(x) {
                                         let st = if deleted { gone } else if x.tag is .Null { null } else if x.tag is .Int | .Real { right } else { plain }
-                                        v.text_box("v", if x.tag is .Null { "NULL" } else { cell_line(x) }, cw, .Fill, st)
+                                        let jump = links[c - left] is .Some(k) && t.link_values(k, row) is .Some(_)
+                                        let room: ui.Sizing = if jump { .Fixed { pt: std.num.max(t.grid.widths[c] - JUMP_W, 0.0) } } else { cw }
+                                        v.text_box("v", if x.tag is .Null { "NULL" } else { cell_line(x) }, room, .Fill, st)
+                                        if jump {
+                                            v.col("jump", ui.Box { w: .Fixed { pt: JUMP_W }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                                draw_icon(mut v, "i", Icon.Jump, if on { p.accent_ink } else { p.faint }, 11.0)
+                                            }
+                                        }
                                     } else { v.text_box("v", "default", cw, .Fill, null) }
                                 }
                             }

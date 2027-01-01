@@ -72,6 +72,8 @@ pub enum Job {
     /// Deleting a password from the keyring.
     Forget
     Schema { views: bool }
+    /// The foreign keys, after the schema they belong to.
+    Links
     Page(u64)
     Count(u64)
     Structure(u64)
@@ -239,6 +241,9 @@ pub enum Msg {
     ShowSet(u64)
 
     Grid { cmd: GridCmd, rows: u64, width: f32 }
+    /// Opens the row that a foreign key refers to, from the selected cell or from another.
+    Follow
+    FollowAt { row: u64, col: u64 }
     ResizeColumn { col: u64, by: f32, start: bool }
     CellText(str)
     CellCommit { down: bool }
@@ -315,6 +320,51 @@ pub fn Tab.value(t: Tab, row: u64, col: u64) -> Option<Cell> {
     if t.staged.value(row, col) is .Some(c) { return .Some(c.to_owned()) }
     if t.shown >= t.sets.len() || row >= t.sets[t.shown].rows { return .None }
     if t.sets[t.shown].cell(row, col) is .Some(c) { .Some(c.to_owned()) } else { .None }
+}
+
+/// The foreign key a column of the shown rows follows, as a place in `rel.links`.
+pub fn Tab.link_of(t: Tab, col: u64) -> Option<u64> {
+    if !(t.kind is .Data) || col >= t.col_count() { return .None }
+    t.rel.link_of(t.sets[t.shown].columns[col])
+}
+
+/// The values a row holds for a foreign key. `.None` when they lead nowhere, as NULL does.
+pub fn Tab.link_values(t: Tab, link: u64, row: u64) -> Option<Vec<Cell>> {
+    let out: Vec<Cell> = []
+    for name in t.rel.links[link].columns {
+        for c in t.first_col()..t.col_count() {
+            if t.sets[t.shown].columns[c] != name { continue }
+            let x = t.value(row, c) ?? return .None
+            if x.tag is .Null | .Blob { return .None }
+            out.push(x)
+            break
+        }
+    }
+    if out.len() == t.rel.links[link].columns.len() { .Some(out) } else { .None }
+}
+
+/// Filters to the rows that hold `values`, and shows that in the filter bar.
+pub fn Tab.filter_to(mut t: Tab, dialect: Dialect, names: Vec<str>, values: Vec<Cell>) {
+    t.view = .Rows
+    t.page.offset = 0
+    t.grid.row = 0
+    t.grid.top = 0
+    if names.len() == 1 && t.rel.column(names[0]) is .Some(k) {
+        // A bound text never equals a number in a SQLite column without a type.
+        let kind = t.rel.columns[k].kind.clone()
+        let untyped = dialect is .Sqlite && (kind == "" || kind.contains("blob")) && !(values[0].tag is .Text)
+        if !untyped {
+            t.filter_sql = false
+            t.filter_col = k
+            t.filter_op = .Equals
+            t.filter_text = values[0].text.clone()
+            t.page.filter = .Column { name: names[0].clone(), op: .Equals, value: values[0].text.clone() }
+            return
+        }
+    }
+    t.filter_sql = true
+    t.filter_text = match_sql(dialect, names, values)
+    t.page.filter = .Sql(t.filter_text.clone())
 }
 
 /// Why the selected cell cannot be edited, or "".

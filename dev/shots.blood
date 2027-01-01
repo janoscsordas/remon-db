@@ -61,6 +61,8 @@ pub fn main() -> u8 {
         if name == "wide" { go(mut a, .NewQuery); typed(mut a, "DELETE FROM orders;\nUPDATE customers SET city = 'Osaka';"); go(mut a, .Run { all: true }) }
         if name == "find" { go(mut a, .OpenTable(table(a, "orders"))); go(mut a, .Find) }
         if name == "found" { go(mut a, .Find); go(mut a, .FindText("or")); go(mut a, .FindMove(1)) }
+        if name == "links" { go(mut a, .OpenTable(table(a, "orders"))); grid(mut a, .Select { row: 2, col: 1 }) }
+        if name == "landed" { go(mut a, .OpenTable(table(a, "orders"))); go(mut a, .FollowAt { row: 2, col: 1 }) }
         if name == "preview" { go(mut a, .OpenTable(table(a, "orders"))) }
         if name == "busy" { go(mut a, .NewQuery); typed(mut a, "select * from orders"); a.tabs[0].busy = true; a.polls = 65 }
         if name == "menu" { go(mut a, .OpenMenu(.FilterOp)) }

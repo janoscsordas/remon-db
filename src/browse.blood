@@ -116,6 +116,16 @@ pub fn export_request(r: Relation, dialect: Dialect, p: Page) -> Request {
 
 pub const EXPORT_ROWS: u64 = 1_000_000
 
+/// An SQL condition for rows that hold these values.
+pub fn match_sql(dialect: Dialect, names: Vec<str>, values: Vec<Cell>) -> str {
+    let terms: Vec<str> = []
+    for i in 0..names.len() {
+        let bare = dialect is .Sqlite && values[i].tag is .Int | .Real
+        terms.push("${quote_ident(names[i])} = ${if bare { values[i].text.clone() } else { quote_text(values[i].text) }}")
+    }
+    std.text.join(terms, " AND ")
+}
+
 // ---- Staged edits ----
 
 @derive(Eq, Show)

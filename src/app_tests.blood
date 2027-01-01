@@ -586,3 +586,120 @@ test "the search stays closed over a question and without a database" {
         assert !finding(r)
     }
 }
+
+const STAFF: str = "PRAGMA foreign_keys = OFF; CREATE TABLE city(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE person(id INTEGER PRIMARY KEY, city_id INTEGER REFERENCES city(id), boss INTEGER REFERENCES person(id)); CREATE TABLE free(k PRIMARY KEY); CREATE TABLE usesfree(k REFERENCES free); INSERT INTO city VALUES (1,'Pécs'),(2,'Osaka'),(3,'Oslo'); INSERT INTO person VALUES (1,2,NULL),(2,3,1),(3,9,1); INSERT INTO free VALUES (5),('5'); INSERT INTO usesfree VALUES (5);"
+
+fn open_named(mut r: Rig, name: str) needs { Native, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = find_relation(r.held.a.schema, "main", name) else { assert false; return }
+    deliver(mut r, .OpenTable(i))
+}
+
+/// Clicks the arrow at the end of a cell.
+fn click_arrow(mut r: Rig, row: u64, col: u64) needs { Native, std.sys.Fs, std.sys.Clock } {
+    let .Some(at) = r.w.rect_of(grid_id()) else { assert false; return }
+    let i = r.held.a.active_index() ?? 0
+    let x = at.x + 54.0 - JUMP_W / 2.0
+    for c in r.held.a.tabs[i].grid.left..col + 1 { x += r.held.a.tabs[i].grid.widths[c] }
+    click(mut r, x, at.y + HEAD_H + row.to_f32() * ROW_H + 10.0)
+}
+
+fn now(r: Rig) -> Tab { r.held.a.tabs[r.held.a.active_index() ?? 0].clone() }
+
+test "the arrow in a foreign key opens the row it refers to" {
+    provide { Native, std.sys.Host } {
+        let r = opened(STAFF)
+        open_named(mut r, "person")
+        // Elsewhere in the cell a click only selects.
+        click_cell(mut r, 0, 1)
+        assert now(r).title == "person"
+        click_arrow(mut r, 0, 1)
+        assert r.held.a.tabs.len() == 3
+        assert now(r).title == "city"
+        assert now(r).rows() == 1
+        assert now(r).value(0, 1) == .Some(Cell.of_text("Osaka"))
+        assert now(r).filter_text == "2"
+        assert r.held.a.tabs[1].title == "person"
+        // The open tab is used again, with the new row.
+        deliver(mut r, .SelectTab(r.held.a.tabs[1].id))
+        click_cell(mut r, 1, 1)
+        key(mut r, .Char { ch: 'j' }, CTRL)
+        assert r.held.a.tabs.len() == 3
+        assert now(r).value(0, 1) == .Some(Cell.of_text("Oslo"))
+        deliver(mut r, .ClearFilter)
+        assert now(r).rows() == 3
+        // A row that is missing.
+        deliver(mut r, .SelectTab(r.held.a.tabs[1].id))
+        click_arrow(mut r, 2, 1)
+        assert now(r).title == "city"
+        assert now(r).rows() == 0
+        assert now(r).page.filter != Filter.None
+        r.held.a.session.close()
+    }
+}
+
+test "cells that refer to nothing stay where they are" {
+    provide { Native, std.sys.Host } {
+        let r = opened(STAFF)
+        open_named(mut r, "person")
+        click_arrow(mut r, 0, 2)
+        assert now(r).grid.col == 2
+        key(mut r, .Char { ch: 'j' }, CTRL)
+        assert r.held.a.toast is .Some(_)
+        click_arrow(mut r, 0, 0)
+        assert r.held.a.tabs.len() == 2
+        assert now(r).title == "person"
+        r.held.a.session.close()
+    }
+}
+
+test "a key to the same table filters its own tab" {
+    provide { Native, std.sys.Host } {
+        let r = opened(STAFF)
+        open_named(mut r, "person")
+        click_arrow(mut r, 1, 2)
+        assert r.held.a.tabs.len() == 2
+        assert now(r).rows() == 1
+        assert now(r).value(0, 0) == .Some(Cell.of_int(1))
+        r.held.a.session.close()
+    }
+}
+
+test "following a key never drops unsaved changes" {
+    provide { Native, std.sys.Host } {
+        let r = opened(STAFF)
+        open_named(mut r, "city")
+        click_cell(mut r, 0, 1)
+        deliver(mut r, .CellNull)
+        assert now(r).staged.is_dirty()
+        open_named(mut r, "person")
+        click_arrow(mut r, 0, 1)
+        assert now(r).title == "city"
+        assert now(r).staged.is_dirty()
+        assert now(r).rows() == 3
+        assert r.held.a.toast is .Some(_)
+        // A change in the table it starts from stays too, and is what gets followed.
+        let .Some(k) = find_relation(r.held.a.schema, "main", "person") else { assert false; return }
+        deliver(mut r, .Discard)
+        deliver(mut r, .OpenTable(k))
+        click_cell(mut r, 0, 1)
+        key(mut r, .Enter, ui.Mods {})
+        key(mut r, .Char { ch: 'a' }, CTRL)
+        words(mut r, "1")
+        key(mut r, .Char { ch: 'j' }, CTRL)
+        assert now(r).title == "city"
+        assert now(r).value(0, 1) == .Some(Cell.of_text("Pécs"))
+        for t in r.held.a.tabs { if t.title == "person" { assert t.staged.is_dirty() } }
+        r.held.a.session.close()
+    }
+}
+
+test "numbers are found in SQLite columns without a type" {
+    provide { Native, std.sys.Host } {
+        let r = opened(STAFF)
+        open_named(mut r, "usesfree")
+        deliver(mut r, .Follow)
+        assert now(r).title == "free"
+        assert now(r).total == .Some(1)
+        r.held.a.session.close()
+    }
+}

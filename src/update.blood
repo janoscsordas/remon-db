@@ -60,6 +60,14 @@ pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, st
                 a.expanded = a.expanded.filter { x => x != name }
             } else { a.expanded.push(name.clone()) }
         }
+        .Follow => if a.active_index() is .Some(i) {
+            if a.tabs[i].grid.editing is .Some(_) { a.commit_cell(false, mut c) }
+            a.follow(a.tabs[i].grid.row, a.tabs[i].grid.col, mut c)
+        }
+        .FollowAt { row, col } => {
+            if a.active_index() is .Some(i) && a.tabs[i].grid.editing is .Some(_) { a.commit_cell(false, mut c) }
+            a.follow(row, col, mut c)
+        }
         .OpenTable(i) => {
             if a.dialog is .Find(_) { a.dialog = .None }
             a.open_table(i, mut c)
@@ -371,12 +379,22 @@ priv fn App.finish(mut a: App, job: Job, reply: Reply, mut c: ui.Cmds<Msg>) need
         .Schema { views } => {
             if reply.ok && reply.sets.len() > 0 {
                 a.schema = read_schema(reply.sets[0])
+                a.enqueue(.Links, links_request(a.dialect), mut c)
                 a.collect_words()
                 a.restore_tabs(mut c)
             } else if views {
                 // One broken view fails the query, so try again without their columns.
                 a.enqueue(.Schema { views: false }, schema_request(a.dialect, false), mut c)
             } else { a.say(reply.error, .Bad, mut c); a.restore_tabs(mut c) }
+        }
+        .Links => {
+            if !reply.ok || reply.sets.len() == 0 { a.say("The foreign keys could not be read.\n${reply.error}", .Bad, mut c); return }
+            read_links(mut a.schema, reply.sets[0])
+            for i in 0..a.tabs.len() {
+                if a.tabs[i].kind is .Data && find_relation(a.schema, a.tabs[i].rel.schema, a.tabs[i].rel.name) is .Some(k) {
+                    a.tabs[i].rel.links = a.schema[k].links.clone()
+                }
+            }
         }
         .Page(id) => {
             let i = a.tab_index(id) ?? return
@@ -388,6 +406,7 @@ priv fn App.finish(mut a: App, job: Job, reply: Reply, mut c: ui.Cmds<Msg>) need
             let same = a.tabs[i].sets.len() > 0 && a.tabs[i].sets[0].columns == set.columns
             if !same { a.tabs[i].grid.widths = fit_columns(set) }
             a.tabs[i].sets = [set]
+            if !same { for k in 0..a.tabs[i].grid.widths.len() { if a.tabs[i].link_of(k) is .Some(_) { a.tabs[i].grid.widths[k] += JUMP_W - 8.0 } } }
             a.tabs[i].staged = Staged {}
             let first = a.tabs[i].first_col()
             let n = a.tabs[i].rows()
@@ -653,6 +672,22 @@ priv fn App.close_tab(mut a: App, id: u64, mut c: ui.Cmds<Msg>) needs { Native }
     if a.active == id && a.tabs.len() > 0 { a.select_tab(a.tabs[std.num.min(i, a.tabs.len() - 1)].id, mut c) }
 }
 
+/// Goes to the row that the foreign key in a cell refers to. The tab it starts from is kept.
+priv fn App.follow(mut a: App, row: u64, col: u64, mut c: ui.Cmds<Msg>) needs { Native } {
+    let i = a.active_index() ?? return
+    if !(a.tabs[i].kind is .Data) || !(a.tabs[i].view is .Rows) { return }
+    if a.tabs[i].link_of(col) is .Some(k) && a.tabs[i].link_values(k, row) is .Some(values) {
+        let link = a.tabs[i].rel.links[k].clone()
+        let to = find_relation(a.schema, link.schema, link.table) ?? return
+        a.tabs[i].grid.row = row
+        a.tabs[i].grid.col = col
+        a.keep()
+        a.open_at(to, link.to, values, mut c)
+        return
+    }
+    a.say("This cell does not refer to another row.", .Info, mut c)
+}
+
 /// Gives the keyboard back to what was open behind the search.
 priv fn App.close_finder(mut a: App, mut c: ui.Cmds<Msg>) {
     a.dialog = .None
@@ -670,7 +705,10 @@ priv fn App.move_finder(mut a: App, by: i64, scroll: bool) {
 
 /// Shows a table. It takes the place of a table nobody worked in, so looking through a database
 /// does not pile up tabs. Opening the table that is already showing keeps its tab.
-priv fn App.open_table(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native } {
+priv fn App.open_table(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native } { a.open_at(i, [], [], mut c) }
+
+/// Like `open_table`, showing only the rows whose `names` hold `values` unless those are empty.
+priv fn App.open_at(mut a: App, i: u64, names: Vec<str>, values: Vec<Cell>, mut c: ui.Cmds<Msg>) needs { Native } {
     let rel = a.schema.get_cloned(i) ?? return
     let spare: Option<u64> = .None
     for k in 0..a.tabs.len() {
@@ -678,13 +716,20 @@ priv fn App.open_table(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native }
         if a.tabs[k].rel.schema == rel.schema && a.tabs[k].rel.name == rel.name {
             let id = a.tabs[k].id
             if id == a.active { a.keep() }
-            a.select_tab(id, mut c)
+            if names.len() > 0 && a.may_reload(k, mut c) {
+                a.tabs[k].filter_to(a.dialect, names, values)
+                a.active = id
+                a.menu = .None
+                a.load_page(k, true, mut c)
+                c.focus(grid_id())
+            } else { a.select_tab(id, mut c) }
             return
         }
         if !a.tabs[k].kept && !a.tabs[k].staged.is_dirty() { spare = .Some(k) }
     }
     let key = rel.row_key(a.dialect)
     let fresh = Tab { id: 0, kind: .Data, title: rel.title(), rel, key, read_only: a.current.read_only }
+    if names.len() > 0 { fresh.filter_to(a.dialect, names, values) }
     let at = a.tabs.len()
     if spare is .Some(k) {
         // The new id keeps late results of the old table out.

@@ -61,6 +61,7 @@ build/remon postgres://me@host/shop  # PostgreSQL
 | Ctrl+T, Ctrl+W, Ctrl+Tab | New query, close tab, next tab |
 | Enter or F2 | Edit the selected cell |
 | Delete, Ctrl+Delete | Set the cell to NULL, delete the row |
+| Ctrl+J, or the arrow in a cell | Go to the row a foreign key refers to |
 | Ctrl+S | Save staged changes |
 | Ctrl+C, Ctrl+Shift+C | Copy the cell, copy the row as JSON |
 | Ctrl+I | Show or hide the row inspector |

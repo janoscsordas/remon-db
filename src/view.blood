@@ -37,6 +37,7 @@ priv fn draw_main(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
     v.key(.Char { ch: 's' }, cmd, .Apply)
     v.key(.Char { ch: 'i' }, cmd, .Inspector)
     v.key(.Char { ch: 'p' }, cmd, .Find)
+    v.key(.Char { ch: 'j' }, cmd, .Follow)
     v.key(.Tab, cmd, .NextTab)
     v.key(.Enter, cmd, .Run { all: false })
     v.key(.Enter, ui.Mods { cmd: true, shift: true }, .Run { all: true })

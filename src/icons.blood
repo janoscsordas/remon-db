@@ -3,7 +3,7 @@
 namespace remon
 
 @derive(Copy, Eq, Show)
-pub enum Icon { Table, View, Query, Database, Folder, Refresh, Close, Plus, Up, Down, ChevronDown, ChevronLeft, ChevronRight, Sun, Moon, Trash, Inspect, Check, Lock, Pencil }
+pub enum Icon { Table, View, Query, Database, Folder, Refresh, Close, Plus, Up, Down, ChevronDown, ChevronLeft, ChevronRight, Sun, Moon, Trash, Inspect, Check, Lock, Pencil, Jump }
 
 @derive(Copy)
 priv struct Pen { k: f32, st: ui.canvas.StrokeStyle }
@@ -101,6 +101,7 @@ pub fn draw_icon(mut v: ui.View<Msg>, key: str, icon: Icon, color: ui.Color, siz
                 seg(mut c, p, 6.0, 12.4, 13.0, 5.4)
                 seg(mut c, p, 10.6, 3.0, 13.0, 5.4)
             }
+            .Jump => { seg(mut c, p, 4.0, 12.0, 12.0, 4.0); seg(mut c, p, 5.6, 4.0, 12.0, 4.0); seg(mut c, p, 12.0, 4.0, 12.0, 10.4) }
             .Inspect => {
                 seg(mut c, p, 2.0, 3.0, 14.0, 3.0)
                 seg(mut c, p, 2.0, 13.0, 14.0, 13.0)
