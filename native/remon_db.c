@@ -11,6 +11,7 @@
 // where str is u32 length + UTF-8 bytes.
 
 #define _GNU_SOURCE
+#define __STDC_WANT_LIB_EXT1__ 1 // memset_s on macOS
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <libpq-fe.h>
@@ -444,7 +445,11 @@ static void pg_quiet(void *arg, const PGresult *r) { (void)arg; (void)r; }
 
 static void wipe(char *p) {
     if (!p) return;
+#ifdef __APPLE__
+    memset_s(p, strlen(p), 0, strlen(p));
+#else
     explicit_bzero(p, strlen(p));
+#endif
     free(p);
 }
 
