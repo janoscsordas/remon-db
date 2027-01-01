@@ -10,6 +10,7 @@ A desktop database client for SQLite and PostgreSQL, written in [Blood](https://
 - Look through tables in one tab: a table you only looked at is replaced by the next one, and its
   name is drawn faint. Sorting, filtering or editing keeps the tab, and so does clicking it again.
 - Sort, page and filter rows, with a simple filter or your own `WHERE` clause.
+- Follow a foreign key to the row it refers to with the arrow in its cell.
 - Edit cells, add rows and delete rows. Changes are staged and the bottom bar turns lemon, then they
   are saved in one transaction. If a row no longer matches, nothing is written.
 - Write SQL with highlighting and completion from the schema. Run one statement, a selection or
@@ -32,7 +33,8 @@ Settings, history, saved queries and open tabs are plain text in `~/.config/remo
 
 ## Install
 
-Unpack `remon-VERSION-linux-x86_64.tar.gz` and run `./install.sh`. It installs for you alone, in
+Download `remon-VERSION-linux-x86_64.tar.gz` from the
+[releases](https://github.com/janoscsordas/remon-db/releases), unpack it and run `./install.sh`. It installs for you alone, in
 `~/.local`, and names any library that is missing. `./install.sh --uninstall` removes it again.
 It runs on 64-bit Intel and AMD systems with glibc 2.36 or newer, such as Debian 12, and needs a
 Vulkan driver. remon is young, and so is Blood: treat it as a beta.
