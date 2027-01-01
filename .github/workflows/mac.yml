@@ -1,0 +1,56 @@
+# Builds and tests remon on a Mac.
+name: mac
+on:
+  push:
+    branches: [mac]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      BLOOD_VERSION: 0.0.28
+      BLOOD_SHA256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sw_vers; uname -m; clang --version | head -1
+          brew install --quiet libpq
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          bin=$(dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f | head -1)")
+          echo "$bin" >> "$GITHUB_PATH"
+          printf '#!/bin/sh\nexec clang -I%s/include -L%s/lib "$@"\n' "$(brew --prefix libpq)" "$(brew --prefix libpq)" > "$RUNNER_TEMP/cc"
+          chmod +x "$RUNNER_TEMP/cc"
+          echo "BLOOD_CC=$RUNNER_TEMP/cc" >> "$GITHUB_ENV"
+      - name: Check
+        run: blood --version && blood check
+      - name: Test
+        run: blood test
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build remon.main -o build/remon
+          file build/remon; otool -L build/remon
+      - name: Pictures
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p shots; python3 dev/demo.py "$RUNNER_TEMP/shop.db"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          blood build remon.shots.main -o "$RUNNER_TEMP/shots"
+          for s in connect table query found; do "$RUNNER_TEMP/shots" "$RUNNER_TEMP/shop.db" "$s" --headless-render "shots/$s.png" --frames 6; done
+          ls -la shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mac-trial
+          path: |
+            shots
+            build/remon
+          retention-days: 7
