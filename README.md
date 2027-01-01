@@ -21,7 +21,7 @@ A desktop database client for SQLite and PostgreSQL, written in [Blood](https://
 - Give queries a name and find them again in the sidebar or with Ctrl+P, per database.
 - Come back to the tabs and unsaved SQL you left, also after a crash. Queries are not run again.
 - Keep a history of queries and a list of connections. Passwords are kept only if you ask, and only
-  in the system keyring (GNOME Keyring, KWallet or another Secret Service).
+  in the system keyring (GNOME Keyring, KWallet or another Secret Service; the Keychain on a Mac).
 
 Tables without a primary key are read only on PostgreSQL. SQLite tables use their rowid instead.
 

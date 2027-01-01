@@ -16,4 +16,6 @@ security unlock-keychain -p throwaway "$t/test.keychain-db"
 export REMON_TEST_PG="host=127.0.0.1 port=55433 user=postgres password=test-only dbname=postgres"
 export REMON_TEST_KEYRING="127.0.0.1:55433:postgres:test-only:postgres"
 blood test
+# The keyring test tries a wrong password on purpose. Without it in the log, the test did not run.
+grep -m1 'password authentication failed' "$t/log"
 security list-keychains -s "$old"
