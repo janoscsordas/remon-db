@@ -1,0 +1,184 @@
+/// Draws result sets. Only the rows and columns in view become nodes, and the whole grid is one
+/// input target: a click is mapped to a cell by its position.
+namespace remon
+
+pub const HEAD_H: f32 = 30.0
+priv const NUM_W: f32 = 54.0
+
+/// How many whole rows fit in a grid of height `h`.
+pub fn grid_rows(h: f32) -> u64 { (std.num.max(h - HEAD_H, 0.0) / ROW_H).to_u64() }
+
+priv fn send(rows: u64, width: f32, move cmd: GridCmd) -> ui.Reply<Msg> { .Send(.Grid { cmd, rows, width }) }
+
+priv fn grid_reply(move ev: ui.InputEvent, t: Tab, rows: u64, width: f32) -> ui.Reply<Msg> {
+    let page = std.num.max(rows, 2).to_i64() - 1
+    let mods = ev.mods
+    match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) || ev.y < HEAD_H { return .Pass }
+            let row = t.grid.top + ((ev.y - HEAD_H) / ROW_H).to_u64()
+            if row >= t.rows() { return .Take }
+            let x = NUM_W
+            let col = t.grid.left
+            while col + 1 < t.col_count() && col < t.grid.widths.len() && ev.x >= x + t.grid.widths[col] { x += t.grid.widths[col]; col += 1 }
+            if ev.x < NUM_W { col = t.grid.col }
+            // The first click of a double click has already selected the cell.
+            send(rows, width, if clicks == 2 && ev.x >= NUM_W { .Edit } else { .Select { row, col } })
+        }
+        .Wheel { dx, dy, .. } => send(rows, width, if mods.shift && dx == 0.0 { .Wheel { dx: dy, dy: 0.0 } } else { .Wheel { dx, dy } })
+        .Text { text } => if mods.cmd || mods.opt { .Pass } else { send(rows, width, .Replace(text.clone())) }
+        .Key { key, .. } => match key {
+            .Up => send(rows, width, .Move { rows: -1, cols: 0 })
+            .Down => send(rows, width, .Move { rows: 1, cols: 0 })
+            .Left => send(rows, width, .Move { rows: 0, cols: -1 })
+            .Right | .Tab if !mods.shift => send(rows, width, .Move { rows: 0, cols: 1 })
+            .Tab => send(rows, width, .Move { rows: 0, cols: -1 })
+            .PageUp => send(rows, width, .Move { rows: -page, cols: 0 })
+            .PageDown => send(rows, width, .Move { rows: page, cols: 0 })
+            .Home => send(rows, width, if mods.cmd { .Move { rows: -1_000_000_000, cols: 0 } } else { .Move { rows: 0, cols: -100_000 } })
+            .End => send(rows, width, if mods.cmd { .Move { rows: 1_000_000_000, cols: 0 } } else { .Move { rows: 0, cols: 100_000 } })
+            .Enter if !mods.cmd => send(rows, width, .Edit)
+            .F { n } if n == 2 => send(rows, width, .Edit)
+            .Delete => .Send(if mods.cmd { .DeleteRow } else { .CellNull })
+            .Char { ch } if mods.cmd && ch == 'c' => .Send(if mods.shift { .CopyRow } else { .CopyCell })
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+/// One line of a value: line breaks show as marks and long text is cut.
+pub fn cell_line(c: Cell) -> str {
+    let s = c.text.clone()
+    if s.len() > 240 { s = s[..s.floor_char_boundary(240)].clone(); s.push("…") }
+    if s.contains("\n") || s.contains("\t") || s.contains("\r") {
+        return s.replace("\r", "").replace("\n", " ⏎ ").replace("\t", " ")
+    }
+    s
+}
+
+pub fn draw_grid(mut v: ui.View<Msg>, p: Palette, t: Tab, w: f32, h: f32) {
+    let rows = grid_rows(h)
+    let first = t.first_col()
+    let left = std.num.max(t.grid.left, first)
+    let width = w - NUM_W
+    let cols = t.grid.visible_cols(left, width)
+    let total = t.rows()
+    let data = t.kind is .Data
+    let page_rows = if t.shown < t.sets.len() { t.sets[t.shown].rows } else { 0 }
+
+    let head_bg = p.bg
+    let shell = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    let head = v.style(ui.Style { bg: .Some(head_bg) })
+    let title = v.style(ui.Style {
+        color: .Some(p.text), font: ui.Font.sized(12.0, SANS_SEMIBOLD), pad: ui.Insets.xy(10.0, 0.0)
+        bg: .Some(head_bg), hover_bg: .Some(if data { p.hover } else { head_bg })
+    })
+    let num = v.style(ui.Style { text_trim: .Cap, color: .Some(p.faint), font: ui.Font.aligned(11.0, MONO, .Right), pad: ui.Insets { right: 12.0 } })
+    let line = v.style(ui.Style { bg: .Some(p.tint(p.line, 0.75)) })
+    let base = ui.Style { text_trim: .Cap, font: ui.Font.sized(CELL_PT, MONO), pad: ui.Insets.xy(10.0, 0.0), color: .Some(p.text) }
+    let plain = v.style(base)
+    let right = v.style(ui.Style { font: ui.Font.aligned(CELL_PT, MONO, .Right), ..base })
+    let null = v.style(ui.Style { color: .Some(p.faint), font: ui.Font.sized(10.5, MONO), ..base })
+    let gone = v.style(ui.Style { color: .Some(p.bad), ..base })
+
+    v.col("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: HEAD_H - 1.0 }, style: head }) { mut v =>
+            v.spacer("n", .Fixed { pt: NUM_W }, .Fill)
+            for c in left..left + cols {
+                draw_heading(mut v, p, t, c, title)
+            }
+        }
+        rule_h(mut v, p, "under")
+        v.stack("rows", ui.Box { h: .Fill }) { mut v =>
+            v.col("lines", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..std.num.min(rows + 1, total - std.num.min(t.grid.top, total)) {
+                    let row = t.grid.top + i
+                    let deleted = data && t.staged.deleted.contains(row)
+                    let fresh = data && row >= page_rows
+                    let here = row == t.grid.row
+                    let bg = if deleted { p.tint(p.bad, 0.15) } else if fresh { p.tint(p.good, 0.12) }
+                        else if here { p.tint(p.text, 0.05) } else { ui.Color.clear() }
+                    v.col_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, style: v.style(ui.Style { bg: .Some(bg) }) }) { mut v =>
+                        v.row("r", ui.Box { h: .Fixed { pt: ROW_H - 1.0 } }) { mut v =>
+                            v.text_box("n", if fresh { "+" } else { "${t.page.offset + row + 1}" }, .Fixed { pt: NUM_W }, .Fill, num)
+                            for c in left..left + cols {
+                                let cw: ui.Sizing = .Fixed { pt: t.grid.widths[c] }
+                                let on = here && c == t.grid.col
+                                let edited = data && !fresh && t.staged.value(row, c) is .Some(_)
+                                let frame = v.style(ui.Style {
+                                    clip_children: true, border_w: if on { 1.5 } else { 0.0 }, border: .Some(p.mark)
+                                    bg: .Some(if edited { p.tint(p.accent, if p.light { 0.55 } else { 0.3 }) } else if on { p.tint(p.accent, if p.light { 0.25 } else { 0.1 }) } else { ui.Color.clear() })
+                                })
+                                v.row_ix(c, ui.Box { w: cw, h: .Fill, style: frame }) { mut v =>
+                                    if t.value(row, c) is .Some(x) {
+                                        let st = if deleted { gone } else if x.tag is .Null { null } else if x.tag is .Int | .Real { right } else { plain }
+                                        v.text_box("v", if x.tag is .Null { "NULL" } else { cell_line(x) }, cw, .Fill, st)
+                                    } else { v.text_box("v", "default", cw, .Fill, null) }
+                                }
+                            }
+                        }
+                        v.rect("under", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+                    }
+                }
+            }
+            if t.grid.editing is .Some(text) && t.grid.row >= t.grid.top && t.grid.col >= left && t.grid.col < left + cols {
+                let x = NUM_W
+                for c in left..t.grid.col { x += t.grid.widths[c] }
+                let y = (t.grid.row - t.grid.top).to_f32() * ROW_H
+                draw_cell_field(mut v, p, text, x, y, std.num.max(t.grid.widths[t.grid.col], 150.0))
+            }
+            if total > rows && rows > 0 {
+                let track = h - HEAD_H
+                let thumb = std.num.max(track * rows.to_f32() / total.to_f32(), 24.0)
+                let y = (track - thumb) * t.grid.top.to_f32() / (total - rows).to_f32()
+                let st = v.style(ui.Style { bg: .Some(p.tint(p.text, 0.28)), radius: 3.0 })
+                v.row("bar", ui.Box { h: .Fill, pad: ui.Insets { left: w - 9.0, top: std.num.min(y, track - thumb) } }) { mut v =>
+                    v.rect("thumb", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: thumb }, style: st })
+                }
+            }
+        }
+    }
+    v.on_input { move ev => grid_reply(move ev, t, rows, width) }
+    v.describe_label("Rows")
+}
+
+/// Whether the first value of a column is a number, which puts its heading on the right too.
+priv fn is_numeric(t: Tab, c: u64) -> bool {
+    for row in 0..std.num.min(t.sets[t.shown].rows, 20) {
+        if t.sets[t.shown].cell(row, c) is .Some(x) && !(x.tag is .Null) { return x.tag is .Int | .Real }
+    }
+    false
+}
+
+priv fn draw_heading(mut v: ui.View<Msg>, p: Palette, t: Tab, c: u64, title: ui.StyleId) {
+    let name = t.sets[t.shown].columns[c].clone()
+    let w = t.grid.widths[c]
+    let key = t.key is .Columns(names) && names.contains(name)
+    v.row_ix(c, ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center }) { mut v =>
+        v.row("name", ui.Box { h: .Fill, align: .Center, gap: 5.0, style: title }) { mut v =>
+            if t.kind is .Data { v.on_click(.SortBy(c)) }
+            if is_numeric(t, c) { v.space() }
+            v.text_box("t", name, .Hug, .Hug, ink(mut v, if key { p.accent_ink } else { p.muted }, 12.0, SANS_SEMIBOLD))
+            if t.page.sort is .Some(s) && s.column == name {
+                symbol(mut v, "dir", if s.desc { Icon.Down } else { Icon.Up }, p.accent_ink, 10.0)
+            }
+        }
+        let edge = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.accent), pressed_bg: .Some(p.accent), pad: ui.Insets.zero() })
+        v.rect("edge", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fill, style: edge })
+        v.on_drag { ev => .Some(.ResizeColumn { col: c, by: ev.x - ev.start_x, start: ev.kind is .Start }) }
+    }
+}
+
+priv fn draw_cell_field(mut v: ui.View<Msg>, p: Palette, text: str, x: f32, y: f32, w: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised), border_w: 1.5, border: .Some(p.mark), color: .Some(p.text), caret_ink: .Some(p.accent_ink)
+        font: ui.Font.sized(CELL_PT, MONO), pad: ui.Insets.xy(9.0, 0.0)
+    })
+    v.col("edit", ui.Box { pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.field("field", "Cell value", text, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: ROW_H }, style: st }, { move s => .CellText(s) })
+        v.on_key(.Enter, ui.Mods {}, .CellCommit { down: true })
+        v.on_key(.Tab, ui.Mods {}, .CellCommit { down: false })
+        v.on_key(.Escape, ui.Mods {}, .CellCancel)
+    }
+}

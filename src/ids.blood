@@ -1,0 +1,9 @@
+/// Paths of the nodes that commands move the keyboard focus to. They mirror the keys in the views.
+namespace remon
+
+priv fn page_id() -> ui.Id { ui.key("root").child("main").child("content").child("page") }
+
+pub fn grid_id() -> ui.Id { page_id().child("results").child("grid") }
+pub fn cell_field_id() -> ui.Id { grid_id().child("rows").child("edit").child("field") }
+pub fn editor_id() -> ui.Id { page_id().child("sql").child("text") }
+pub fn cell_editor_id() -> ui.Id { ui.key("root").child("dialog").child("card").child("text") }

@@ -1,0 +1,93 @@
+namespace remon
+
+/// Runs the same story against either database: read the schema, load a page, write staged edits.
+fn story(s: Session, dialect: Dialect, script: str, schema_name: str) needs { Native, std.sys.Clock } {
+    let hello = wait(s)
+    assert hello.error == ""
+    assert run(s, Request.sql(script)).error == ""
+    let reply = run(s, schema_request(dialect, true))
+    assert reply.error == ""
+    let rels = read_schema(reply.sets[0]).filter { r => r.schema == schema_name }
+    assert rels.len() == 3
+    let t = rels[1].clone()
+    assert t.name == "remon people"
+    assert t.columns.len() == 4
+    assert t.columns[0].key == 1
+    assert t.columns[1].not_null
+    assert t.columns[3].generated
+    assert rels[2].kind is .View
+
+    let st = run(s, structure_request(dialect, t))
+    assert st.error == ""
+    assert st.sets.len() == 3
+    assert st.sets[0].rows > 0
+    assert st.sets[2].text(0, 0).contains("remon people")
+
+    let page = Page { filter: .Column { name: "id", op: .Contains, value: "1" }, sort: .Some(Sort { column: "name", desc: true }) }
+    let got = run(s, page_request(t, dialect, page))
+    assert got.error == ""
+    assert got.sets[0].rows == 2
+    assert got.sets[0].text(0, 1) == "Lin"
+    assert run(s, count_request(t, dialect, page.filter)).sets[0].text(0, 0) == "2"
+
+    let edits = Staged { inserted: 1 }
+    edits.set(0, 1, Cell.of_text("Lin's"), .None)
+    edits.set(0, 2, Cell.null(), .None)
+    edits.set(2, 0, Cell.of_text("40"), .None)
+    edits.set(2, 1, Cell.of_text("New"), .None)
+    edits.toggle_delete(1, 2)
+    let .Some(req) = apply_request(t, dialect, got.sets[0], edits) else { assert false; return }
+    let done = run(s, req)
+    assert done.error == ""
+    assert !done.in_tx
+    let after = run(s, page_request(t, dialect, Page {}))
+    assert after.sets[0].rows == 3
+    assert after.sets[0].text(1, 1) == "Lin's"
+    assert after.sets[0].text(2, 0) == "40"
+
+    // The same edits again: the deleted row is gone, so nothing at all may change.
+    let again = run(s, req)
+    assert again.error.starts_with("Expected to change 1")
+    assert run(s, page_request(t, dialect, Page {})).sets == after.sets
+}
+
+test "the table view works end to end on SQLite" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, ":memory:", true)
+        defer s.close()
+        story(s, .Sqlite, """
+CREATE TABLE "remon people"(id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL DEFAULT 1.5, up TEXT AS (upper(name)));
+CREATE UNIQUE INDEX people_name ON "remon people"(name);
+CREATE TABLE "a pet"(owner REFERENCES "remon people"(id), kind);
+CREATE VIEW "remon view" AS SELECT name FROM "remon people";
+INSERT INTO "remon people"(id, name) VALUES (1, 'Ada'), (2, 'Bo'), (12, 'Lin');
+""", "main")
+    }
+}
+
+/// Needs a scratch server: REMON_TEST_PG="host=127.0.0.1 port=55432 user=postgres password=remon"
+test "the table view works end to end on PostgreSQL" {
+    provide { Native, std.sys.Host } {
+        let .Some(target) = std.sys.Env.var("REMON_TEST_PG") else { return }
+        let s = Session.open(.Postgres, target, false)
+        defer s.close()
+        story(s, .Postgres, """
+DROP SCHEMA IF EXISTS remon_test CASCADE; CREATE SCHEMA remon_test; SET search_path = remon_test;
+CREATE TABLE "remon people"(id int PRIMARY KEY, name text NOT NULL, score float8 DEFAULT 1.5, up text GENERATED ALWAYS AS (upper(name)) STORED);
+CREATE UNIQUE INDEX people_name ON "remon people"(name);
+CREATE TABLE "a pet"(owner int REFERENCES "remon people"(id), kind text);
+CREATE VIEW "remon view" AS SELECT name FROM "remon people";
+INSERT INTO "remon people"(id, name) VALUES (1, 'Ada'), (2, 'Bo'), (12, 'Lin');
+""", "remon_test")
+        let bad = run(s, Request.sql("SELECT 'é', nope"))
+        assert bad.error == "column \"nope\" does not exist"
+        assert bad.error_at == .Some(13)
+        assert run(s, Request.sql("BEGIN")).in_tx
+        assert run(s, Request { stmts: [Stmt { sql: "SELECT 1" }], atomic: true }).in_tx
+        assert !run(s, Request.sql("ROLLBACK")).in_tx
+        assert s.submit(Request.sql("SELECT pg_sleep(20)"))
+        std.time.sleep(std.time.millis(100))
+        s.cancel()
+        assert wait(s).error.contains("cancel")
+    }
+}

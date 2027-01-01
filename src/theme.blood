@@ -1,0 +1,183 @@
+/// Colours, type and the small controls every screen shares.
+///
+/// "Remon" is Japanese for lemon, and the colours come from the grove: leaf green around the data,
+/// pith white behind it, and lemon only for what is selected, unsaved or the main thing to do.
+namespace remon
+
+@derive(Copy)
+pub struct Palette {
+    pub light: bool
+    pub bg: ui.Color
+    /// Strips and quiet controls on `bg`.
+    pub panel: ui.Color
+    /// Menus and dialogs.
+    pub raised: ui.Color
+    pub hover: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    /// Lemon, as a fill.
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    /// The green that can be read as text on `bg`.
+    pub accent_ink: ui.Color
+    /// The outline of the selected cell.
+    pub mark: ui.Color
+    pub good: ui.Color
+    pub bad: ui.Color
+    pub string: ui.Color
+    pub number: ui.Color
+    pub quoted: ui.Color
+    pub pith: ui.Color
+    pub flesh: ui.Color
+    pub flesh_empty: ui.Color
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn palette(light: bool) -> Palette {
+    if light {
+        return Palette {
+            light, bg: rgb(0xffffff), panel: rgb(0xeff4ee), raised: rgb(0xffffff), hover: rgb(0xe1eadf)
+            line: rgb(0xd5dfd3), text: rgb(0x14231b), muted: rgb(0x4d6156), faint: rgb(0x6c7f74)
+            accent: rgb(0xffd92e), on_accent: rgb(0x2b2600), accent_ink: rgb(0x1a6e46), mark: rgb(0x1a6e46)
+            good: rgb(0x1a6e46), bad: rgb(0xb8322a), string: rgb(0x8a5a00), number: rgb(0x2a5caa), quoted: rgb(0x7a3e8e)
+            pith: rgb(0xfffbe0), flesh: rgb(0xffe45c), flesh_empty: rgb(0xfff3ae)
+        }
+    }
+    Palette {
+        light, bg: rgb(0x17241d), panel: rgb(0x1d2c24), raised: rgb(0x24362c), hover: rgb(0x2b4035)
+        line: rgb(0x2f4338), text: rgb(0xe9f0ea), muted: rgb(0xa8b9ad), faint: rgb(0x83978a)
+        accent: rgb(0xffd92e), on_accent: rgb(0x2b2600), accent_ink: rgb(0x8fd4a4), mark: rgb(0xffd92e)
+        good: rgb(0xa0d995), bad: rgb(0xf59b8b), string: rgb(0xecd07a), number: rgb(0x92c6ef), quoted: rgb(0xd3aae4)
+        pith: rgb(0xfffbe0), flesh: rgb(0xffe45c), flesh_empty: rgb(0xfff3ae)
+    }
+}
+
+/// The same controls on the leaf green sidebar.
+pub fn Palette.grove(p: Palette) -> Palette {
+    Palette {
+        bg: rgb(if p.light { 0x1b4a35 } else { 0x123627 }), panel: rgb(if p.light { 0x143a29 } else { 0x0c281c })
+        hover: rgb(if p.light { 0x265e44 } else { 0x1b4834 }), line: rgb(if p.light { 0x2f6a4f } else { 0x225540 })
+        text: rgb(0xf0f6ee), muted: rgb(0xbdd3c4), faint: rgb(0x9abba7), accent_ink: rgb(0xffd92e), mark: rgb(0xffd92e), light: false, ..p
+    }
+}
+
+/// The same controls on lemon, for the bar that holds unsaved changes.
+pub fn Palette.lemon(p: Palette) -> Palette {
+    Palette {
+        bg: p.accent, panel: p.accent, hover: rgb(0xf0c500), line: rgb(0xe0b800), text: p.on_accent, muted: p.on_accent, faint: rgb(0x6b5d00)
+        accent: p.on_accent, on_accent: p.accent, accent_ink: p.on_accent, ..p
+    }
+}
+
+// Type. `load_fonts` fills these slots; a family that is not installed leaves the system's own.
+pub const SANS: u8 = 16
+pub const SANS_MEDIUM: u8 = 17
+pub const SANS_SEMIBOLD: u8 = 18
+pub const MONO: u8 = 19
+
+pub fn load_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    for w in 0..3 {
+        let face = SANS + w.to_u8()
+        if !sh.font(face, "Adwaita Sans", w.to_u8()) && !sh.font(face, "Inter", w.to_u8()) { let _ = sh.font(face, "sans-serif", w.to_u8()) }
+    }
+    if !sh.font(MONO, "Adwaita Mono", 0) { let _ = sh.font(MONO, "monospace", 0) }
+}
+
+/// `c` laid over the background at strength `a`.
+pub fn Palette.tint(p: Palette, c: ui.Color, a: f32) -> ui.Color { ui.Color.over_srgb(p.bg, c, a) }
+
+pub fn ink<Msg>(mut v: ui.View<Msg>, c: ui.Color, pt: f32, face: u8 = SANS) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: ui.Font.sized(pt, face) })
+}
+
+@derive(Copy, Eq)
+pub enum Look { Primary, Plain, Quiet, Danger }
+
+/// A push button. `off` draws it disabled and drops the message.
+pub fn push(mut v: ui.View<Msg>, p: Palette, key: str, label: str, look: Look, off: bool, move msg: Msg) {
+    let (bg, fg) = match look {
+        .Primary => (p.accent, p.on_accent)
+        .Plain => (p.panel, p.text)
+        .Quiet => (ui.Color.clear(), p.muted)
+        .Danger => (p.tint(p.bad, 0.16), p.bad)
+    }
+    let style = ui.Style {
+        bg: .Some(bg), color: .Some(fg), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0)
+        text_trim: .Cap, font: ui.Font.aligned(12.5, SANS_MEDIUM, .Center)
+        opacity: if off { 0.45 } else { 1.0 }
+    }
+    if off {
+        v.text_box(key, label, .Hug, .Fixed { pt: 28.0 }, v.style(style))
+        v.describe(ui.DISABLED, "")
+        return
+    }
+    let over = if look is .Quiet { p.hover } else { ui.Color.over_srgb(bg, p.text, 0.10) }
+    style.hover_bg = .Some(over)
+    style.pressed_bg = .Some(ui.Color.over_srgb(over, p.text, 0.10))
+    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, v.style(style), move msg)
+}
+
+/// A square button with only an icon; `label` is what a screen reader says.
+pub fn icon_push(mut v: ui.View<Msg>, p: Palette, key: str, icon: Icon, label: str, c: ui.Color, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 5.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.line), bg: .Some(ui.Color.clear()) })
+    v.row(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        draw_icon(mut v, "i", icon, c, 14.0)
+    }
+}
+
+pub fn symbol(mut v: ui.View<Msg>, key: str, icon: Icon, c: ui.Color, pt: f32) {
+    draw_icon(mut v, key, icon, c, pt + 2.0)
+}
+
+/// `empty` dims the hint, which a field draws in its own text colour.
+pub fn field_style(mut v: ui.View<Msg>, p: Palette, mono: bool, empty: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if p.light { p.bg } else { p.panel }), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.faint)
+        pressed_border: .Some(p.accent_ink), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), color: .Some(if empty { p.faint } else { p.text }), caret_ink: .Some(p.accent_ink)
+        font: ui.Font.sized(12.5, if mono { MONO } else { SANS })
+    })
+}
+
+/// One of a few views to choose between, for use inside `segments`.
+pub fn segment(mut v: ui.View<Msg>, p: Palette, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.hover } else { ui.Color.clear() }), hover_bg: .Some(p.hover), color: .Some(if on { p.text } else { p.muted })
+        text_trim: .Cap, font: ui.Font.aligned(12.5, if on { SANS_SEMIBOLD } else { SANS }, .Center), radius: 5.0, pad: ui.Insets.zero()
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+/// The one-pixel lines between areas.
+pub fn rule_h(mut v: ui.View<Msg>, p: Palette, key: str) {
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+pub fn rule_v(mut v: ui.View<Msg>, p: Palette, key: str) {
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+/// A list that drops down from the control it is declared after.
+pub fn dropdown(mut v: ui.View<Msg>, p: Palette, key: str, x: f32, y: f32, w: f32, items: Vec<str>, picked: u64, pick: |u64| -> Msg) {
+    let shell = v.style(ui.Style {
+        overlay: true, bg: .Some(p.raised), border_w: 1.0, border: .Some(p.line), radius: 8.0, clip_children: true
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.3, pad: ui.Insets.all(4.0)
+    })
+    let shown: f32 = std.num.min(items.len(), 11).to_f32()
+    v.stack(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.scroll("list", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: shown * 28.0 + 10.0 }, style: shell }) { mut v =>
+            for i in 0..items.len() {
+                let st = v.style(ui.Style {
+                    overlay: true, bg: .Some(if i == picked { ui.Color.over_srgb(p.raised, p.accent, if p.light { 0.4 } else { 0.2 }) } else { ui.Color.clear() }), hover_bg: .Some(p.hover)
+                    text_trim: .Cap, color: .Some(p.text), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), font: ui.Font.sized(12.5, SANS)
+                })
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 } }) { mut v => v.button_box("item", items[i], .Fill, .Fill, st, pick(i)) }
+            }
+        }
+    }
+}

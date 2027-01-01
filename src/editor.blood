@@ -1,0 +1,272 @@
+/// The SQL editor's text model. Positions are byte offsets on character boundaries; columns count
+/// characters, which is what a monospaced font draws.
+namespace remon
+
+priv const UNDO_LIMIT: u64 = 200
+
+priv struct Snapshot { text: str, caret: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Move { Left, Right, Up, Down, WordLeft, WordRight, LineStart, LineEnd, PageUp, PageDown, DocStart, DocEnd }
+
+pub struct Editor {
+    pub text: str = ""
+    pub caret: u64 = 0
+    /// The other end of the selection; equal to `caret` when nothing is selected.
+    pub anchor: u64 = 0
+    /// First visible line and column.
+    pub top: u64 = 0
+    pub left: u64 = 0
+    /// The pointer is down, so moving it selects.
+    pub dragging: bool = false
+    priv goal: Option<u64> = .None
+    priv undo: Vec<Snapshot> = []
+    priv redo: Vec<Snapshot> = []
+    /// Consecutive typing undoes as one step.
+    priv typing: bool = false
+}
+
+pub fn Editor.new(text: str) -> Editor {
+    Editor { text: text.clone(), caret: text.len(), anchor: text.len() }
+}
+
+pub fn Editor.selection(e: Editor) -> (u64, u64) {
+    (std.num.min(e.caret, e.anchor), std.num.max(e.caret, e.anchor))
+}
+
+pub fn Editor.selected(e: Editor) -> str {
+    let (a, b) = e.selection()
+    e.text[a..b].clone()
+}
+
+/// Byte offsets where each line starts.
+pub fn line_starts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..s.len() { if s.byte(i) == '\n' { out.push(i + 1) } }
+    out
+}
+
+/// The end of the line starting at `from`, before its newline.
+pub fn line_end(s: str, from: u64) -> u64 { s.find_from("\n", from) ?? s.len() }
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if (s.byte(i) & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+fn prev_char(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+
+fn next_char(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    std.num.min(i, s.len())
+}
+
+/// Line and column of byte `at`.
+pub fn Editor.line_col(e: Editor, at: u64) -> (u64, u64) {
+    let line: u64 = 0
+    let from: u64 = 0
+    for i in 0..at { if e.text.byte(i) == '\n' { line += 1; from = i + 1 } }
+    (line, char_count(e.text[from..at]))
+}
+
+/// The byte offset nearest to `line`, `col`.
+pub fn Editor.offset(e: Editor, line: u64, col: u64) -> u64 {
+    let starts = line_starts(e.text)
+    let from = starts[std.num.min(line, starts.len() - 1)]
+    let end = line_end(e.text, from)
+    let at = from
+    for _ in 0..col {
+        if at >= end { break }
+        at = next_char(e.text, at)
+    }
+    at
+}
+
+priv fn Editor.save(mut e: Editor, typing: bool) {
+    if !(typing && e.typing) {
+        if e.undo.len() >= UNDO_LIMIT { let _ = try e.undo.remove(0) }
+        e.undo.push(Snapshot { text: e.text.clone(), caret: e.caret })
+    }
+    e.typing = typing
+    e.redo.clear()
+}
+
+priv fn Editor.splice(mut e: Editor, from: u64, to: u64, s: str) {
+    let next = e.text[..from].clone()
+    next.push(s)
+    next.push(e.text[to..])
+    e.text = next
+    e.caret = from + s.len()
+    e.anchor = e.caret
+    e.goal = .None
+}
+
+/// Replaces the selection with `s`.
+pub fn Editor.insert(mut e: Editor, s: str) {
+    let clean = s.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
+    let (a, b) = e.selection()
+    if a == b && clean == "" { return }
+    // Undo stops at line breaks and pastes.
+    e.save(a == b && char_count(clean) == 1 && clean != "\n")
+    e.splice(a, b, clean)
+}
+
+/// A line break that keeps the current line's indentation.
+pub fn Editor.newline(mut e: Editor) {
+    let (a, _) = e.selection()
+    let from = a
+    while from > 0 && e.text.byte(from - 1) != '\n' { from -= 1 }
+    let i = from
+    while i < a && e.text.byte(i) == ' ' { i += 1 }
+    let s = "\n"
+    s.push(e.text[from..i])
+    e.insert(s)
+}
+
+/// Deletes the selection, or what `m` would move over.
+pub fn Editor.delete(mut e: Editor, m: Move) {
+    let (a, b) = e.selection()
+    if a == b {
+        let to = e.target(m, 1)
+        a = std.num.min(e.caret, to)
+        b = std.num.max(e.caret, to)
+        if a == b { return }
+    }
+    e.save(false)
+    e.splice(a, b, "")
+}
+
+/// Replaces bytes `from..to`, for completions.
+pub fn Editor.replace(mut e: Editor, from: u64, to: u64, s: str) {
+    e.save(false)
+    e.splice(from, to, s)
+}
+
+priv fn Editor.target(e: Editor, m: Move, page: u64) -> u64 {
+    let s = e.text.clone()
+    match m {
+        .Left => prev_char(s, e.caret)
+        .Right => next_char(s, e.caret)
+        .WordLeft => {
+            let i = e.caret
+            while i > 0 && !is_word(s.byte(i - 1)) { i -= 1 }
+            while i > 0 && is_word(s.byte(i - 1)) { i -= 1 }
+            i
+        }
+        .WordRight => {
+            let i = e.caret
+            while i < s.len() && !is_word(s.byte(i)) { i += 1 }
+            while i < s.len() && is_word(s.byte(i)) { i += 1 }
+            i
+        }
+        .LineStart => {
+            let (line, _) = e.line_col(e.caret)
+            e.offset(line, 0)
+        }
+        .LineEnd => line_end(s, e.caret)
+        .DocStart => 0
+        .DocEnd => s.len()
+        .Up | .PageUp => {
+            let (line, col) = e.line_col(e.caret)
+            let by: u64 = if m is .Up { 1 } else { page }
+            if line == 0 { 0 } else { e.offset(if line > by { line - by } else { 0 }, e.goal ?? col) }
+        }
+        .Down | .PageDown => {
+            let (line, col) = e.line_col(e.caret)
+            let by: u64 = if m is .Down { 1 } else { page }
+            let last = line_starts(s).len() - 1
+            if line == last { s.len() } else { e.offset(std.num.min(line + by, last), e.goal ?? col) }
+        }
+    }
+}
+
+/// Moves the caret; `select` keeps the anchor where it is.
+pub fn Editor.go(mut e: Editor, m: Move, select: bool, page: u64) {
+    let (a, b) = e.selection()
+    e.typing = false
+    let vertical = m is .Up | .Down | .PageUp | .PageDown
+    let (_, col) = e.line_col(e.caret)
+    let goal: Option<u64> = if vertical { .Some(e.goal ?? col) } else { .None }
+    // An unshifted arrow leaves a selection at the end it points to.
+    let to = if a != b && !select && m is .Left { a }
+        else if a != b && !select && m is .Right { b }
+        else { e.target(m, page) }
+    e.caret = to
+    if !select { e.anchor = to }
+    e.goal = goal
+}
+
+pub fn Editor.place(mut e: Editor, at: u64, select: bool) {
+    e.caret = e.text.floor_char_boundary(std.num.min(at, e.text.len()))
+    if !select { e.anchor = e.caret }
+    e.goal = .None
+    e.typing = false
+}
+
+pub fn Editor.select_word(mut e: Editor, at: u64) {
+    let a = std.num.min(at, e.text.len())
+    let b = a
+    while a > 0 && is_word(e.text.byte(a - 1)) { a -= 1 }
+    while b < e.text.len() && is_word(e.text.byte(b)) { b += 1 }
+    e.anchor = a
+    e.caret = b
+    e.goal = .None
+}
+
+pub fn Editor.select_all(mut e: Editor) {
+    e.anchor = 0
+    e.caret = e.text.len()
+    e.goal = .None
+}
+
+pub fn Editor.undo(mut e: Editor) {
+    let snap = try { e.undo.pop()? } catch { NotFound {} => return }
+    e.redo.push(Snapshot { text: e.text.clone(), caret: e.caret })
+    e.restore(move snap)
+}
+
+pub fn Editor.redo(mut e: Editor) {
+    let snap = try { e.redo.pop()? } catch { NotFound {} => return }
+    e.undo.push(Snapshot { text: e.text.clone(), caret: e.caret })
+    e.restore(move snap)
+}
+
+priv fn Editor.restore(mut e: Editor, move snap: Snapshot) {
+    e.text = snap.text.clone()
+    e.caret = snap.caret
+    e.anchor = snap.caret
+    e.goal = .None
+    e.typing = false
+}
+
+/// Scrolls just enough to show the caret in a view of `lines` by `cols`.
+pub fn Editor.reveal(mut e: Editor, lines: u64, cols: u64) {
+    let (line, col) = e.line_col(e.caret)
+    if line < e.top { e.top = line }
+    if lines > 0 && line >= e.top + lines { e.top = line + 1 - lines }
+    if col < e.left { e.left = if col > 8 { col - 8 } else { 0 } }
+    if cols > 0 && col >= e.left + cols { e.left = col + 1 - cols }
+}
+
+pub fn Editor.scroll(mut e: Editor, lines: i64) {
+    let last = line_starts(e.text).len() - 1
+    e.top = shift(e.top, lines, last)
+}
+
+/// `at + by`, kept within `0..=max`.
+pub fn shift(at: u64, by: i64, max: u64) -> u64 {
+    if by < 0 {
+        let d = (0 - by).to_u64()
+        return if d > at { 0 } else { std.num.min(at - d, max) }
+    }
+    std.num.min(at + by.to_u64(), max)
+}
+
+/// Where the word being typed at the caret starts.
+pub fn Editor.word_start(e: Editor) -> u64 {
+    let i = e.caret
+    while i > 0 && is_word(e.text.byte(i - 1)) { i -= 1 }
+    i
+}

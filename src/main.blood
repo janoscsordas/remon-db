@@ -1,0 +1,50 @@
+/// `remon [FILE | postgres://URL]` opens the window, connected when a database is given.
+namespace remon
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Native, std.sys.Host } {
+        let app = App {}
+        app.start()
+        let sh = ui.Window.open(1240.0, 780.0, "remon", if app.store.light { .Light } else { .Dark }, ui.SurfaceMode.Standard {})
+        if !sh.is_open() {
+            std.sys.Stdio.eprintln("remon: could not open a window")
+            return 2
+        }
+        defer sh.close()
+        load_fonts(mut sh)
+        let scene = ui.Scene.new<Msg>(1240.0, 780.0)
+        if first_arg() is .Some(target) {
+            app.form.fields = if target.contains("://") { Saved { kind: "postgres", host: target } } else { Saved { kind: "sqlite", path: target } }
+            // Only a timer set by a dispatch survives into the window loop.
+            ui.dispatch_with(mut scene, mut app, Msg.Connect { create: false }, draw) { _, move msg, move c =>
+                c.after(std.time.millis(1), move msg)
+                move c
+            }
+        }
+        let host = sh.host_handle()
+        sh.run_with(mut scene, mut app, 16, draw) { mut a, move msg, move c =>
+            // The clipboard belongs to the window, so it is read and written here.
+            let next: Msg = match msg {
+                .Paste { lines, cols } => .Edit { cmd: .Type(ui.engine.host_clipboard_read(host) ?? ""), lines, cols }
+                .PastePassword => {
+                    let s = a.form.password.clone()
+                    s.push((ui.engine.host_clipboard_read(host) ?? "").trim())
+                    .FormPassword(s)
+                }
+                _ => msg.clone()
+            }
+            update(mut a, move next, mut c)
+            if a.clip is .Some(text) { let _ = ui.engine.host_clipboard_write(host, text) }
+            a.clip = .None
+            move c
+        }
+        app.session.close()
+        0
+    }
+}
+
+/// The first argument that is not an option of the window toolkit.
+fn first_arg() -> Option<str> needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() > 0 && !args[0].starts_with("--") { .Some(args[0].clone()) } else { .None }
+}

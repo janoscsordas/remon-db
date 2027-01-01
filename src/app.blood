@@ -1,0 +1,353 @@
+/// Application state. `update.blood` changes it and the `view_*` files draw it.
+namespace remon
+
+@derive(Copy, Eq, Show)
+pub enum TabKind { Query, Data }
+
+@derive(Copy, Eq, Show)
+pub enum DataView { Rows, Structure }
+
+@derive(Copy, Eq, Show)
+pub enum Side { Tables, History }
+
+@derive(Copy, Eq, Show)
+pub enum Menu { None, FilterColumn, FilterOp, Export }
+
+/// Scroll position and selection of a result grid. Columns index the result set.
+@derive(Eq, Show)
+pub struct Grid {
+    pub top: u64 = 0
+    pub left: u64 = 0
+    pub row: u64 = 0
+    pub col: u64 = 0
+    pub widths: Vec<f32> = []
+    /// The text being typed into the selected cell.
+    pub editing: Option<str> = .None
+    /// Part of a row left over from the last wheel events.
+    pub wheel: f32 = 0.0
+    /// The width of a column when its edge was grabbed.
+    pub resize_from: f32 = 0.0
+}
+
+pub struct Completion { pub items: Vec<str>, pub picked: u64 = 0 }
+
+pub struct Tab {
+    pub id: u64
+    pub kind: TabKind
+    pub title: str
+    pub busy: bool = false
+    pub error: str = ""
+    pub micros: u64 = 0
+    pub grid: Grid = Grid {}
+    /// A query's result sets, or the one loaded page of a relation.
+    pub sets: Vec<ResultSet> = []
+    pub shown: u64 = 0
+
+    // Query tabs
+    pub editor: Editor = Editor {}
+    pub completion: Option<Completion> = .None
+    pub ran: bool = false
+
+    // Data tabs
+    /// Someone worked in this tab, so opening another table must not replace it.
+    pub kept: bool = false
+    pub rel: Relation = Relation { schema: "", name: "" }
+    pub key: RowKey = .None
+    pub page: Page = Page {}
+    pub total: Option<u64> = .None
+    pub staged: Staged = Staged {}
+    pub view: DataView = .Rows
+    pub structure: Vec<ResultSet> = []
+    pub filter_col: u64 = 0
+    pub filter_op: FilterOp = .Contains
+    pub filter_text: str = ""
+    pub filter_sql: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Job {
+    Connect
+    Schema { views: bool }
+    Page(u64)
+    Count(u64)
+    Structure(u64)
+    /// `base` is where the SQL starts in the editor, to place an error.
+    Query { tab: u64, base: u64, sql: str }
+    Apply(u64)
+    Export { path: str, format: Format }
+    Transaction
+}
+
+pub struct Queued { pub job: Job, pub request: Request }
+
+@derive(Eq, Show)
+pub enum Dialog {
+    None
+    CloseTab(u64)
+    Disconnect
+    Export { format: Format, path: str }
+    /// Editing a value that does not fit on one line, in `App.cell_editor`.
+    Cell
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Info, Good, Bad }
+
+@derive(Eq, Show)
+pub struct Toast { pub text: str, pub tone: Tone, pub seq: u64 }
+
+pub struct Form {
+    pub fields: Saved = Saved { kind: "sqlite", host: "localhost", port: "5432", user: "postgres" }
+    pub password: str = ""
+    pub error: str = ""
+    pub dir: str = ""
+    pub entries: Vec<Entry> = []
+}
+
+@derive(Eq, Show)
+pub struct Entry { pub name: str, pub is_dir: bool }
+
+pub struct App {
+    pub store: Store = Store {}
+    pub config: str = ""
+    pub home: str = ""
+    pub form: Form = Form {}
+
+    pub session: Session = Session {}
+    pub connected: bool = false
+    pub dialect: Dialect = .Sqlite
+    pub current: Saved = Saved { kind: "sqlite" }
+    pub in_tx: bool = false
+    pub schema: Vec<Relation> = []
+    pub loading_schema: bool = false
+    pub words: Vec<str> = []
+
+    pub job: Option<Job> = .None
+    pub queue: Vec<Queued> = []
+    /// How often the running job was asked for its result. It paces the busy indicator.
+    pub polls: u64 = 0
+
+    pub side: Side = .Tables
+    pub side_filter: str = ""
+    pub expanded: Vec<str> = []
+    pub tabs: Vec<Tab> = []
+    pub active: u64 = 0
+    pub next_id: u64 = 1
+    pub inspector: bool = false
+    pub menu: Menu = .None
+    pub dialog: Dialog = .None
+    pub cell_editor: Editor = Editor {}
+    pub toast: Option<Toast> = .None
+    pub toast_seq: u64 = 0
+    /// Text for the system clipboard, taken by the window loop after each update.
+    pub clip: Option<str> = .None
+}
+
+/// What the SQL editor can be told to do. `lines` and `cols` are the size of its view.
+@derive(Eq, Show)
+pub enum EditCmd {
+    Type(str)
+    Newline
+    Delete(Move)
+    Go { to: Move, select: bool }
+    Click { line: u64, col: u64, select: bool, word: bool }
+    /// The pointer that clicked was let go.
+    Release
+    Wheel(i64)
+    SelectAll
+    Undo
+    Redo
+    Copy
+    Cut
+}
+
+@derive(Eq, Show)
+pub enum GridCmd {
+    Select { row: u64, col: u64 }
+    Move { rows: i64, cols: i64 }
+    Wheel { dx: f32, dy: f32 }
+    Edit
+    /// Typing on a selected cell starts replacing its value.
+    Replace(str)
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Kind(Dialect)
+    FormPath(str)
+    FormHost(str)
+    FormPort(str)
+    FormUser(str)
+    FormDatabase(str)
+    FormPassword(str)
+    Connect { create: bool }
+    OpenSaved(u64)
+    Forget(u64)
+    Browse(str)
+    PickFile(str)
+    Disconnect
+
+    Poll
+    Cancel
+    Refresh
+    Side(Side)
+    SideFilter(str)
+    Expand(str)
+    OpenTable(u64)
+    OpenHistory(u64)
+    NewQuery
+    SelectTab(u64)
+    CloseTab(u64)
+    NextTab
+
+    Edit { cmd: EditCmd, lines: u64, cols: u64 }
+    /// The clipboard is read by the window loop, which answers with an Edit or a FormPassword.
+    Paste { lines: u64, cols: u64 }
+    PastePassword
+    Run { all: bool }
+    CompletionMove(i64)
+    CompletionPick(u64)
+    CompletionClose
+    ShowSet(u64)
+
+    Grid { cmd: GridCmd, rows: u64, width: f32 }
+    ResizeColumn { col: u64, by: f32, start: bool }
+    CellText(str)
+    CellCommit { down: bool }
+    CellCancel
+    CellNull
+    CellSave
+    CopyCell
+    CopyRow
+    /// `rows` is how many fit in the grid, to scroll the new one into view.
+    AddRow { rows: u64 }
+    DeleteRow
+    Apply
+    Discard
+
+    SortBy(u64)
+    View(DataView)
+    PageBy(i64)
+    PickColumn(u64)
+    PickOp(u64)
+    FilterText(str)
+    FilterMode
+    ApplyFilter
+    ClearFilter
+
+    OpenMenu(Menu)
+    AskExport(Format)
+    ExportPath(str)
+    ExportNow
+    Confirm
+    Dismiss
+    HideToast(u64)
+    Commit
+    Rollback
+    Theme
+    Inspector
+    Quit
+}
+
+pub const ROW_H: f32 = 26.0
+pub const CELL_PT: f32 = 12.0
+/// The advance of the 12 pt monospaced cell font, close enough to size columns with.
+priv const CELL_ADVANCE: f32 = 7.25
+
+pub fn App.tab_index(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.tabs.len() { if a.tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn App.active_index(a: App) -> Option<u64> { a.tab_index(a.active) }
+
+pub fn Tab.rows(t: Tab) -> u64 {
+    if t.shown >= t.sets.len() { return 0 }
+    t.sets[t.shown].rows + t.staged.inserted
+}
+
+/// The first column to draw: a rowid fetched only to find rows again stays hidden.
+pub fn Tab.first_col(t: Tab) -> u64 {
+    if t.shown < t.sets.len() && t.sets[t.shown].columns.len() > 0 && t.sets[t.shown].columns[0] == ROWID_COLUMN { 1 } else { 0 }
+}
+
+pub fn Tab.col_count(t: Tab) -> u64 { if t.shown < t.sets.len() { t.sets[t.shown].columns.len() } else { 0 } }
+
+/// The value at a grid position, with staged edits applied. `.None` is a field of a new row that
+/// has not been filled in.
+pub fn Tab.value(t: Tab, row: u64, col: u64) -> Option<Cell> {
+    if t.staged.value(row, col) is .Some(c) { return .Some(c.to_owned()) }
+    if t.shown >= t.sets.len() || row >= t.sets[t.shown].rows { return .None }
+    if t.sets[t.shown].cell(row, col) is .Some(c) { .Some(c.to_owned()) } else { .None }
+}
+
+/// Why the selected cell cannot be edited, or "".
+pub fn Tab.locked(t: Tab, col: u64) -> str {
+    if !(t.kind is .Data) { return "Query results are read only. Open the table to edit it." }
+    if t.rel.kind is .View { return "Views are read only." }
+    if t.key is .None { return "This table has no primary key, so its rows cannot be edited safely." }
+    if col >= t.col_count() { return "Nothing is selected." }
+    if t.rel.column(t.sets[t.shown].columns[col]) is .Some(i) && t.rel.columns[i].generated {
+        return "This column is generated by the database."
+    }
+    ""
+}
+
+/// Widths that fit the header and the first rows, within reason.
+pub fn fit_columns(r: ResultSet) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for c in 0..r.columns.len() {
+        let most = char_count(r.columns[c]) + 3
+        for row in 0..std.num.min(r.rows, 100) {
+            if r.cell(row, c) is .Some(x) {
+                // Long text is cut off in the grid, so its exact length does not matter.
+                let n = if x.text.len() > 200 { 200 } else { char_count(x.text) }
+                most = std.num.max(most, if x.tag is .Null { 4 } else { n })
+            }
+        }
+        out.push(std.num.clamp(most.to_f32() * CELL_ADVANCE + 22.0, 64.0, 340.0))
+    }
+    out
+}
+
+/// The columns that fit in `width` from `from` on, counting one that is cut off.
+pub fn Grid.visible_cols(g: Grid, from: u64, width: f32) -> u64 {
+    let x: f32 = 0.0
+    let n: u64 = 0
+    while from + n < g.widths.len() && x < width { x += g.widths[from + n]; n += 1 }
+    n
+}
+
+/// Scrolls just enough to show the selected cell.
+pub fn Grid.reveal(mut g: Grid, rows: u64, width: f32, first_col: u64) {
+    if g.row < g.top { g.top = g.row }
+    if rows > 0 && g.row >= g.top + rows { g.top = g.row + 1 - rows }
+    if g.left < first_col { g.left = first_col }
+    if g.col < g.left { g.left = g.col }
+    loop {
+        if g.left >= g.col { break }
+        let right: f32 = 0.0
+        for c in g.left..g.col + 1 { if c < g.widths.len() { right += g.widths[c] } }
+        if right <= width { break }
+        g.left += 1
+    }
+}
+
+/// 1234567 as "1,234,567".
+pub fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn duration(micros: u64) -> str {
+    if micros < 1000 { return "$micros µs" }
+    if micros < 1_000_000 { return "${micros / 1000}.${micros % 1000 / 100} ms" }
+    "${micros / 1_000_000}.${micros % 1_000_000 / 100_000} s"
+}
+
+pub fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "${thousands(n)} ${one}s" } }

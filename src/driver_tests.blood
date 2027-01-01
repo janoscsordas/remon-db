@@ -1,0 +1,95 @@
+namespace remon
+
+fn wait(s: Session) -> Reply needs { Native, std.sys.Clock } {
+    loop {
+        if s.poll() is .Some(r) { return r }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+fn run(s: Session, r: Request) -> Reply needs { Native, std.sys.Clock } {
+    assert s.submit(r)
+    wait(s)
+}
+
+test "a script returns one set per statement, with typed cells" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, ":memory:", true)
+        assert wait(s).ok
+        let r = run(s, Request.sql("CREATE TABLE t(a INTEGER, b TEXT); -- note\nINSERT INTO t VALUES (1, 'x'), (2, NULL); SELECT a, b, 1.5, x'00ff' FROM t ORDER BY a;"))
+        assert r.error == ""
+        assert r.sets.len() == 3
+        assert r.sets[1].affected == 2
+        assert r.sets[2].rows == 2
+        assert r.sets[2].cells[0] == Cell { tag: .Int, text: "1" }
+        assert r.sets[2].cells[2] == Cell { tag: .Real, text: "1.5" }
+        assert r.sets[2].cells[3] == Cell { tag: .Blob, text: "\\x00ff" }
+        assert r.sets[2].cells[5] == Cell.null()
+        s.close()
+    }
+}
+
+test "errors carry the message and where it happened" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, ":memory:", true)
+        assert wait(s).ok
+        let r = run(s, Request.sql("SELECT 1; SELECT nope"))
+        assert !r.ok
+        assert r.error == "no such column: nope"
+        assert r.error_at == .Some(17)
+        assert r.sets.len() == 1
+        s.close()
+    }
+}
+
+test "an atomic request that matches too few rows changes nothing" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, ":memory:", true)
+        assert wait(s).ok
+        assert run(s, Request.sql("CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1,'a'),(2,'b')")).ok
+        let stmts: Vec<Stmt> = [
+            Stmt { sql: "UPDATE t SET v = ? WHERE id = ?", params: [Cell.of_text("z"), Cell.of_int(1)], expect: .Some(1) },
+            Stmt { sql: "DELETE FROM t WHERE id = ?", params: [Cell.of_int(9)], expect: .Some(1) },
+        ]
+        let r = run(s, Request { stmts, atomic: true })
+        assert !r.ok
+        assert !r.in_tx
+        assert run(s, Request.sql("SELECT v FROM t WHERE id = 1")).sets[0].text(0, 0) == "a"
+        s.close()
+    }
+}
+
+test "opening a file that does not exist fails instead of creating it" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, "/nonexistent/remon.db", false)
+        let r = wait(s)
+        assert !r.ok
+        assert r.error == "unable to open database file"
+        s.close()
+    }
+}
+
+test "a running query can be cancelled" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, ":memory:", true)
+        assert wait(s).ok
+        assert s.submit(Request.sql("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c"))
+        std.time.sleep(std.time.millis(30))
+        assert s.poll() is .None
+        s.cancel()
+        assert wait(s).error == "Query cancelled"
+        assert run(s, Request.sql("SELECT 1")).ok
+        s.close()
+    }
+}
+
+test "rows beyond the limit are dropped and reported" {
+    provide { Native, std.sys.Clock.Live } {
+        let s = Session.open(.Sqlite, ":memory:", true)
+        assert wait(s).ok
+        let r = run(s, Request { stmts: [Stmt { sql: "VALUES (1),(2),(3)" }], max_rows: 2 })
+        assert r.sets[0].rows == 2
+        assert r.sets[0].truncated
+        s.close()
+    }
+}

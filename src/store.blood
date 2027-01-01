@@ -1,0 +1,116 @@
+/// What remon remembers between runs: connections without their passwords, and query history.
+namespace remon
+
+@derive(Eq, Show, std.Json)
+pub struct Saved {
+    /// "sqlite" or "postgres".
+    pub kind: str
+    pub path: str = ""
+    pub host: str = ""
+    pub port: str = ""
+    pub user: str = ""
+    pub database: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryItem { pub sql: str, pub connection: str, pub at: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Store {
+    pub light: bool = false
+    pub saved: Vec<Saved> = []
+    pub history: Vec<HistoryItem> = []
+}
+
+pub const HISTORY_LIMIT: u64 = 200
+
+pub fn Saved.title(s: Saved) -> str {
+    if s.kind == "sqlite" { return file_name(s.path) }
+    if s.host.contains("://") { return s.host.clone() }
+    if s.database == "" { s.host.clone() } else { "${s.database}" }
+}
+
+pub fn Saved.detail(s: Saved) -> str {
+    if s.kind == "sqlite" { return s.path.clone() }
+    if s.host.contains("://") { return "PostgreSQL" }
+    "${s.user}@${s.host}:${s.port}"
+}
+
+pub fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts.get_cloned(parts.len() - 1) ?? path.clone()
+}
+
+/// A connection URL without its password.
+pub fn strip_password(url: str) -> str {
+    let scheme = url.find("://") ?? return url.clone()
+    let rest = url[scheme + 3..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let at = rest[..slash].clone().find("@") ?? return url.clone()
+    let colon = rest[..at].clone().find(":") ?? return url.clone()
+    let out = url[..scheme + 3].clone()
+    out.push(rest[..colon])
+    out.push(rest[at..])
+    out
+}
+
+/// One `key='value'` of a libpq connection string.
+priv fn conn_part(key: str, value: str) -> str {
+    if value.trim() == "" { return "" }
+    "$key='${value.replace("\\", "\\\\").replace("'", "\\'")}' "
+}
+
+pub fn Saved.target(s: Saved, password: str) -> str {
+    if s.kind == "sqlite" { return s.path.clone() }
+    if s.host.contains("://") { return s.host.clone() }
+    let out = conn_part("host", s.host)
+    out.push(conn_part("port", s.port))
+    out.push(conn_part("user", s.user))
+    out.push(conn_part("dbname", s.database))
+    out.push(conn_part("password", password))
+    out
+}
+
+/// Puts `s` first and drops an older copy of it.
+pub fn Store.remember(mut st: Store, s: Saved) {
+    let clean = s.clone()
+    clean.host = strip_password(s.host)
+    let next: Vec<Saved> = [clean.clone()]
+    for old in st.saved { if old != clean { next.push(old.clone()) } }
+    st.saved = next
+}
+
+pub fn Store.log(mut st: Store, sql: str, connection: str, at: str) {
+    let next: Vec<HistoryItem> = [HistoryItem { sql: sql.clone(), connection: connection.clone(), at: at.clone() }]
+    for old in st.history {
+        if next.len() >= HISTORY_LIMIT { break }
+        if !(old.sql == sql && old.connection == connection) { next.push(old.clone()) }
+    }
+    st.history = next
+}
+
+/// `$XDG_CONFIG_HOME/remon-db`, or the usual place under the home directory.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base == "" { base = "${std.sys.Env.var("HOME") ?? "."}/.config" }
+    "$base/remon-db"
+}
+
+/// A missing file is an empty store and a damaged one is set aside. `.None` is a file that could
+/// be neither read nor moved, which must not be overwritten.
+pub fn Store.load(dir: str) -> Option<Store> needs { std.sys.Fs } {
+    let path = "$dir/state.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return .Some(Store {}) }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    try { .Some(std.json.decode<Store>(text)?) } catch {
+        _ => try { std.sys.Fs.rename(path, "$path.damaged")?; .Some(Store {}) } catch { _ => .None }
+    }
+}
+
+pub fn Store.save(st: Store, dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/state.json", std.json.encode<Store>(st))?
+        true
+    } catch { _ => false }
+}

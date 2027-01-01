@@ -1,0 +1,3 @@
+# Source this before building: `. ./.env.sh`
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC="$HOME/.local/wgpu-native/bin/wgpu-clang"

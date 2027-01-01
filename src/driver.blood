@@ -1,0 +1,52 @@
+/// Connections, over the native driver. Nothing here blocks: a request is submitted, then polled.
+namespace remon
+
+pub extern service Native {
+    fn open(kind: u32, target: [u8]) -> u64 = "remon_db_open"
+    fn submit(h: u64, req: [u8]) -> i32 = "remon_db_submit"
+    fn poll(h: u64) -> i64 = "remon_db_poll"
+    fn take(h: u64, mut out: [u8]) -> i64 = "remon_db_take"
+    fn cancel(h: u64) = "remon_db_cancel"
+    fn close(h: u64) = "remon_db_close"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dialect { Sqlite, Postgres }
+
+/// A live driver session. `0` is no session.
+@derive(Copy, Eq, Show)
+pub struct Session { priv raw: u64 = 0 }
+
+pub fn Session.is_open(s: Session) -> bool { s.raw != 0 }
+
+/// Starts connecting. The first `poll` reply says whether it worked.
+pub fn Session.open(dialect: Dialect, target: str, create: bool) -> Session needs { Native } {
+    let kind: u32 = match dialect { .Postgres => 2, .Sqlite => if create { 1 } else { 0 } }
+    let bytes = std.bytes.of_str(target)
+    Session { raw: Native.open(kind, bytes.view_of()) }
+}
+
+pub fn Session.submit(s: Session, r: Request) -> bool needs { Native } {
+    let bytes = r.encode()
+    s.raw != 0 && Native.submit(s.raw, bytes.view_of()) == 1
+}
+
+/// The reply to the last request, once it has finished.
+pub fn Session.poll(s: Session) -> Option<Reply> needs { Native } {
+    if s.raw == 0 { return .None }
+    let n = Native.poll(s.raw)
+    if n < 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    let got = Native.take(s.raw, mut buf.items.slice_mut(0, n.to_u64()))
+    if got != n { return .Some(Reply { ok: false, error: "The database driver lost a result." }) }
+    .Some(Reply.decode(buf.view_of()))
+}
+
+pub fn Session.cancel(s: Session) needs { Native } {
+    if s.raw != 0 { Native.cancel(s.raw) }
+}
+
+pub fn Session.close(mut s: Session) needs { Native } {
+    if s.raw != 0 { Native.close(s.raw) }
+    s.raw = 0
+}

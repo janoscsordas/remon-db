@@ -1,0 +1,168 @@
+/// What is in a database: the queries that read its catalogue, and the shapes they fill.
+namespace remon
+
+@derive(Copy, Eq, Show)
+pub enum RelKind { Table, View }
+
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub kind: str = ""
+    pub not_null: bool = false
+    pub default: str = ""
+    /// Position in the primary key from 1, or 0.
+    pub key: u64 = 0
+    pub generated: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Relation {
+    pub kind: RelKind = .Table
+    pub schema: str
+    pub name: str
+    pub columns: Vec<Column> = []
+}
+
+/// How a row is found again when it is edited.
+@derive(Eq, Show)
+pub enum RowKey {
+    Columns(Vec<str>)
+    /// SQLite's hidden row id, by a name no column of the table hides.
+    Rowid(str)
+    /// Nothing identifies a row, so the data is read only.
+    None
+}
+
+/// `"schema"."name"`; SQLite's main schema and PostgreSQL's public one are left out of titles
+/// but not out of SQL.
+pub fn Relation.sql_name(r: Relation) -> str { "${quote_ident(r.schema)}.${quote_ident(r.name)}" }
+
+pub fn Relation.title(r: Relation) -> str {
+    if r.schema == "main" || r.schema == "public" { r.name.clone() } else { "${r.schema}.${r.name}" }
+}
+
+pub fn Relation.column(r: Relation, name: str) -> Option<u64> {
+    for i in 0..r.columns.len() { if r.columns[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Relation.row_key(r: Relation, dialect: Dialect) -> RowKey {
+    if r.kind is .View { return .None }
+    let names: Vec<str> = []
+    let count: u64 = 0
+    for c in r.columns { if c.key > 0 { count += 1 } }
+    for k in 1..count + 1 { for c in r.columns { if c.key == k { names.push(c.name.clone()) } } }
+    if names.len() > 0 { return .Columns(names) }
+    if dialect is .Sqlite {
+        for id in ["rowid", "_rowid_", "oid"] {
+            let hidden = false
+            for c in r.columns { if lower(c.name) == id { hidden = true } }
+            if !hidden { return .Rowid(id.clone()) }
+        }
+    }
+    .None
+}
+
+/// Every table and view with its columns, one row per column. `views` leaves out the columns of
+/// views, because one broken view would otherwise fail the whole query.
+pub fn schema_request(dialect: Dialect, views: bool) -> Request {
+    let sql = match dialect {
+        .Sqlite => {
+            let of = if views { "m.name" } else { "CASE m.type WHEN 'table' THEN m.name END" }
+            """
+SELECT m.type, 'main', m.name, c.name, c.type, c."notnull", c.dflt_value, c.pk, c.hidden > 1
+FROM sqlite_schema m LEFT JOIN pragma_table_xinfo($of) c ON c.hidden <> 1
+WHERE m.type IN ('table', 'view') AND substr(m.name, 1, 7) <> 'sqlite_'
+ORDER BY m.name COLLATE NOCASE, c.cid
+"""
+        }
+        .Postgres => """
+SELECT CASE WHEN c.relkind IN ('v', 'm') THEN 'view' ELSE 'table' END, n.nspname, c.relname,
+  a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull::int, pg_get_expr(d.adbin, d.adrelid),
+  COALESCE(array_position(i.indkey::int2[], a.attnum) + 1, 0),
+  (a.attgenerated <> '' OR a.attidentity = 'a')::int
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_'
+ORDER BY n.nspname <> 'public', n.nspname, c.relname, a.attnum
+"""
+    }
+    Request.sql(sql)
+}
+
+pub fn read_schema(r: ResultSet) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for i in 0..r.rows {
+        let schema = r.text(i, 1)
+        let name = r.text(i, 2)
+        let fresh = out.len() == 0 || out[out.len() - 1].name != name || out[out.len() - 1].schema != schema
+        if fresh {
+            let kind: RelKind = if r.text(i, 0) == "view" { .View } else { .Table }
+            out.push(Relation { kind, schema, name })
+        }
+        if r.cell(i, 3) is .Some(c) && c.tag is .Null { continue }
+        let last = out.len() - 1
+        out[last].columns.push(Column {
+            name: r.text(i, 3)
+            kind: lower(r.text(i, 4))
+            not_null: r.text(i, 5) == "1"
+            default: r.text(i, 6)
+            key: std.num.parse_u64(r.text(i, 7)) ?? 0
+            generated: r.text(i, 8) == "1"
+        })
+    }
+    out
+}
+
+/// Indexes, foreign keys and the definition of one relation, as three result sets.
+pub fn structure_request(dialect: Dialect, r: Relation) -> Request {
+    let name = quote_text(r.name)
+    let oid = "${quote_text(r.sql_name())}::regclass"
+    let stmts: Vec<Stmt> = match dialect {
+        .Sqlite => [
+            Stmt { sql: """
+SELECT l.name AS "Name", (SELECT group_concat(i.name, ', ') FROM pragma_index_info(l.name) i) AS "Columns",
+  CASE l."unique" WHEN 1 THEN 'yes' ELSE 'no' END AS "Unique"
+FROM pragma_index_list($name) l ORDER BY l.seq
+""" },
+            Stmt { sql: """
+SELECT "from" AS "Column", "table" || COALESCE('.' || "to", '') AS "References",
+  on_update AS "On update", on_delete AS "On delete"
+FROM pragma_foreign_key_list($name) ORDER BY id, seq
+""" },
+            Stmt { sql: "SELECT sql FROM sqlite_schema WHERE tbl_name = $name AND sql IS NOT NULL ORDER BY type NOT IN ('table', 'view'), name" },
+        ]
+        .Postgres => [
+            Stmt { sql: """
+SELECT c.relname AS "Name", pg_get_indexdef(i.indexrelid) AS "Definition",
+  CASE WHEN i.indisunique THEN 'yes' ELSE 'no' END AS "Unique"
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = $oid ORDER BY 1
+""" },
+            Stmt { sql: """
+SELECT conname AS "Name", pg_get_constraintdef(oid) AS "Definition"
+FROM pg_constraint WHERE conrelid = $oid AND contype = 'f' ORDER BY 1
+""" },
+            Stmt { sql: if r.kind is .View { "SELECT pg_get_viewdef($oid, true)" } else { "SELECT ${quote_text(table_ddl(r))}" } },
+        ]
+    }
+    Request { stmts }
+}
+
+/// PostgreSQL keeps no CREATE TABLE text, so this rebuilds the column part of one.
+fn table_ddl(r: Relation) -> str {
+    let lines: Vec<str> = []
+    let keys: Vec<str> = []
+    if r.row_key(.Postgres) is .Columns(names) { for n in names { keys.push(quote_ident(n)) } }
+    for c in r.columns {
+        let line = "  ${quote_ident(c.name)} ${c.kind}"
+        if c.not_null { line.push(" NOT NULL") }
+        if c.default != "" { line.push(if c.generated { " GENERATED ALWAYS AS (${c.default}) STORED" } else { " DEFAULT ${c.default}" }) }
+        lines.push(line)
+    }
+    if keys.len() > 0 { lines.push("  PRIMARY KEY (${std.text.join(keys, ", ")})") }
+    "CREATE TABLE ${r.sql_name()} (\n${std.text.join(lines, ",\n")}\n)"
+}

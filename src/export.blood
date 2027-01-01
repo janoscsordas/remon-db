@@ -1,0 +1,77 @@
+/// Result sets as CSV, JSON and tab-separated text.
+namespace remon
+
+@derive(Copy, Eq, Show)
+pub enum Format { Csv, Json }
+
+pub fn Format.extension(f: Format) -> str { match f { .Csv => "csv", .Json => "json" } }
+
+priv fn put_csv(mut out: str, s: str) {
+    let quote = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") ||
+        s.starts_with(" ") || s.ends_with(" ")
+    if quote {
+        out.push("\"")
+        out.push(s.replace("\"", "\"\""))
+        out.push("\"")
+    } else {
+        out.push(s)
+    }
+}
+
+/// RFC 4180. NULL is an empty field and an empty string is `""`, so they stay apart.
+pub fn to_csv(r: ResultSet) -> str {
+    let out = ""
+    let n = r.columns.len()
+    for c in 0..n {
+        if c > 0 { out.push(",") }
+        put_csv(mut out, r.columns[c])
+    }
+    out.push("\r\n")
+    for i in 0..r.cells.len() {
+        if i % n > 0 { out.push(",") }
+        let cell = r.cells.get_view(i)
+        if cell is .Some(x) {
+            if x.tag is .Text && x.text == "" { out.push("\"\"") } else { put_csv(mut out, x.text) }
+        }
+        if i % n == n - 1 { out.push("\r\n") }
+    }
+    out
+}
+
+/// Whether `s` can stand in JSON as a number. NaN and infinities cannot.
+priv fn json_number(s: str) -> bool {
+    if s == "" { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_digit(b) || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E') { return false }
+    }
+    true
+}
+
+/// An array with one object per row.
+pub fn to_json(r: ResultSet) -> str {
+    let out = "["
+    let n = r.columns.len()
+    let names: Vec<str> = []
+    for c in r.columns { names.push(std.json.encode<str>(c)) }
+    for row in 0..r.rows {
+        out.push(if row > 0 { ",\n  {" } else { "\n  {" })
+        for c in 0..n {
+            if c > 0 { out.push(", ") }
+            out.push(names[c])
+            out.push(": ")
+            if r.cell(row, c) is .Some(x) {
+                match x.tag {
+                    .Null => out.push("null")
+                    .Int | .Real if json_number(x.text) => out.push(x.text)
+                    _ => out.push(std.json.encode<str>(x.text.clone()))
+                }
+            }
+        }
+        out.push("}")
+    }
+    out.push(if r.rows > 0 { "\n]\n" } else { "]\n" })
+    out
+}
+
+pub fn export_text(r: ResultSet, f: Format) -> str { match f { .Csv => to_csv(r), .Json => to_json(r) } }

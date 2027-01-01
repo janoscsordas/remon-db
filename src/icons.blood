@@ -1,0 +1,97 @@
+/// The icons, drawn as strokes on a 16 by 16 grid. The toolkit's own symbols are font glyphs on
+/// Linux, and common fonts lack many of them.
+namespace remon
+
+@derive(Copy, Eq, Show)
+pub enum Icon { Table, View, Query, Database, Folder, Refresh, Close, Plus, Up, Down, ChevronDown, ChevronLeft, ChevronRight, Sun, Moon, Trash, Inspect }
+
+@derive(Copy)
+priv struct Pen { k: f32, st: ui.canvas.StrokeStyle }
+
+priv fn seg(mut c: ui.canvas.Ctx, p: Pen, ax: f32, ay: f32, bx: f32, by: f32) {
+    c.line(ui.canvas.Pt.new(ax * p.k, ay * p.k), ui.canvas.Pt.new(bx * p.k, by * p.k), p.st)
+}
+
+priv fn curve(mut c: ui.canvas.Ctx, p: Pen, ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32) {
+    c.quad_bezier(ui.canvas.Pt.new(ax * p.k, ay * p.k), ui.canvas.Pt.new(cx * p.k, cy * p.k), ui.canvas.Pt.new(bx * p.k, by * p.k), p.st)
+}
+
+pub fn draw_icon(mut v: ui.View<Msg>, key: str, icon: Icon, color: ui.Color, size: f32) {
+    let p = Pen { k: size / 16.0, st: ui.canvas.StrokeStyle { width: 1.35, ink: color } }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        match icon {
+            .Table => {
+                seg(mut c, p, 2.0, 3.0, 14.0, 3.0)
+                seg(mut c, p, 2.0, 13.0, 14.0, 13.0)
+                seg(mut c, p, 2.0, 3.0, 2.0, 13.0)
+                seg(mut c, p, 14.0, 3.0, 14.0, 13.0)
+                seg(mut c, p, 2.0, 6.6, 14.0, 6.6)
+                seg(mut c, p, 6.5, 6.6, 6.5, 13.0)
+            }
+            .View => {
+                curve(mut c, p, 1.5, 8.0, 8.0, 0.5, 14.5, 8.0)
+                curve(mut c, p, 1.5, 8.0, 8.0, 15.5, 14.5, 8.0)
+                c.arc(ui.canvas.Pt.new(8.0 * p.k, 8.0 * p.k), 1.9 * p.k, 0.0, 6.2832, p.st)
+            }
+            .Query => {
+                seg(mut c, p, 3.0, 4.0, 7.0, 8.0)
+                seg(mut c, p, 7.0, 8.0, 3.0, 12.0)
+                seg(mut c, p, 8.5, 12.0, 13.5, 12.0)
+            }
+            .Database => {
+                curve(mut c, p, 3.0, 4.0, 8.0, 1.0, 13.0, 4.0)
+                curve(mut c, p, 3.0, 4.0, 8.0, 7.0, 13.0, 4.0)
+                curve(mut c, p, 3.0, 8.0, 8.0, 11.0, 13.0, 8.0)
+                curve(mut c, p, 3.0, 12.0, 8.0, 15.0, 13.0, 12.0)
+                seg(mut c, p, 3.0, 4.0, 3.0, 12.0)
+                seg(mut c, p, 13.0, 4.0, 13.0, 12.0)
+            }
+            .Folder => {
+                seg(mut c, p, 2.0, 3.5, 6.2, 3.5)
+                seg(mut c, p, 6.2, 3.5, 7.8, 5.3)
+                seg(mut c, p, 7.8, 5.3, 14.0, 5.3)
+                seg(mut c, p, 14.0, 5.3, 14.0, 13.0)
+                seg(mut c, p, 14.0, 13.0, 2.0, 13.0)
+                seg(mut c, p, 2.0, 13.0, 2.0, 3.5)
+            }
+            .Refresh => {
+                c.arc(ui.canvas.Pt.new(8.0 * p.k, 8.0 * p.k), 5.2 * p.k, 0.0, 5.3, p.st)
+                seg(mut c, p, 11.0, 0.8, 11.0, 4.0)
+                seg(mut c, p, 11.0, 4.0, 7.6, 4.4)
+            }
+            .Close => { seg(mut c, p, 4.2, 4.2, 11.8, 11.8); seg(mut c, p, 11.8, 4.2, 4.2, 11.8) }
+            .Plus => { seg(mut c, p, 8.0, 3.0, 8.0, 13.0); seg(mut c, p, 3.0, 8.0, 13.0, 8.0) }
+            .Up => { seg(mut c, p, 8.0, 3.0, 8.0, 13.0); seg(mut c, p, 4.0, 7.0, 8.0, 3.0); seg(mut c, p, 12.0, 7.0, 8.0, 3.0) }
+            .Down => { seg(mut c, p, 8.0, 3.0, 8.0, 13.0); seg(mut c, p, 4.0, 9.0, 8.0, 13.0); seg(mut c, p, 12.0, 9.0, 8.0, 13.0) }
+            .ChevronDown => { seg(mut c, p, 4.0, 6.0, 8.0, 10.0); seg(mut c, p, 8.0, 10.0, 12.0, 6.0) }
+            .ChevronLeft => { seg(mut c, p, 10.0, 4.0, 6.0, 8.0); seg(mut c, p, 6.0, 8.0, 10.0, 12.0) }
+            .Sun => {
+                c.arc(ui.canvas.Pt.new(8.0 * p.k, 8.0 * p.k), 2.8 * p.k, 0.0, 6.2832, p.st)
+                for i in 0..8 {
+                    let a = i.to_f32() * 0.7854
+                    let (x, y) = (std.f32.cos(a), std.f32.sin(a))
+                    seg(mut c, p, 8.0 + x * 5.0, 8.0 + y * 5.0, 8.0 + x * 6.6, 8.0 + y * 6.6)
+                }
+            }
+            .Moon => {
+                c.arc(ui.canvas.Pt.new(8.0 * p.k, 8.0 * p.k), 5.6 * p.k, 0.45, 4.26, p.st)
+                curve(mut c, p, 5.55, 2.96, 6.0, 10.2, 13.04, 10.43)
+            }
+            .Trash => {
+                seg(mut c, p, 2.8, 4.4, 13.2, 4.4)
+                seg(mut c, p, 6.2, 2.4, 9.8, 2.4)
+                seg(mut c, p, 4.2, 4.4, 4.9, 13.6)
+                seg(mut c, p, 11.8, 4.4, 11.1, 13.6)
+                seg(mut c, p, 4.9, 13.6, 11.1, 13.6)
+            }
+            .Inspect => {
+                seg(mut c, p, 2.0, 3.0, 14.0, 3.0)
+                seg(mut c, p, 2.0, 13.0, 14.0, 13.0)
+                seg(mut c, p, 2.0, 3.0, 2.0, 13.0)
+                seg(mut c, p, 14.0, 3.0, 14.0, 13.0)
+                seg(mut c, p, 9.5, 3.0, 9.5, 13.0)
+            }
+            .ChevronRight => { seg(mut c, p, 6.0, 4.0, 10.0, 8.0); seg(mut c, p, 10.0, 8.0, 6.0, 12.0) }
+        }
+    }
+}

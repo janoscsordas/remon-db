@@ -1,0 +1,15 @@
+namespace remon
+
+test "csv quotes what it must and keeps NULL apart from empty" {
+    let r = ResultSet { columns: ["a", "b"], rows: 2, has_rows: true, cells: [
+        Cell.of_text("x,\"y\""), Cell.null(), Cell.of_text(""), Cell.of_int(3),
+    ] }
+    assert to_csv(r) == "a,b\r\n\"x,\"\"y\"\"\",\r\n\"\",3\r\n"
+}
+
+test "json keeps numbers, nulls and awkward text" {
+    let r = ResultSet { columns: ["n", "t"], rows: 2, has_rows: true, cells: [
+        Cell.of_int(7), Cell.of_text("a\n\"b\""), Cell { tag: .Real, text: "NaN" }, Cell.null(),
+    ] }
+    assert to_json(r) == "[\n  {\"n\": 7, \"t\": \"a\\n\\\"b\\\"\"},\n  {\"n\": \"NaN\", \"t\": null}\n]\n"
+}

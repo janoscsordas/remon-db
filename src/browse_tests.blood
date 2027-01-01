@@ -1,0 +1,59 @@
+namespace remon
+
+fn people() -> Relation {
+    Relation { schema: "main", name: "people", columns: [
+        Column { name: "id", kind: "integer", key: 1 }, Column { name: "name", kind: "text" },
+    ] }
+}
+
+fn page() -> ResultSet {
+    ResultSet {
+        columns: ["id", "name"], rows: 2, has_rows: true
+        cells: [Cell.of_int(1), Cell.of_text("Ada"), Cell.of_int(2), Cell.of_text("Bo")]
+    }
+}
+
+test "pages are filtered with bound values and ordered by key" {
+    let filter: Filter = .Column { name: "name", op: .Contains, value: "a_b" }
+    let r = page_request(people(), .Postgres, Page { filter, sort: .Some(Sort { column: "name", desc: true }), limit: 10, offset: 20 })
+    assert r.stmts[0].sql == "SELECT t.* FROM \"main\".\"people\" AS t\nWHERE \"name\"::text ILIKE $$1 ESCAPE '\\'\nORDER BY \"name\" DESC, \"id\"\nLIMIT 10 OFFSET 20"
+    assert r.stmts[0].params[0].text == "%a\\_b%"
+}
+
+test "staged edits become one statement per row" {
+    let s = Staged { inserted: 1 }
+    s.set(0, 1, Cell.of_text("Ada L"), page().cell(0, 1))
+    s.set(2, 1, Cell.of_text("Cy"), .None)
+    s.toggle_delete(1, 2)
+    assert s.count(2) == 3
+    let .Some(r) = apply_request(people(), .Sqlite, page(), s) else { assert false; return }
+    assert r.atomic
+    assert r.stmts.len() == 3
+    assert r.stmts[0].sql == "DELETE FROM \"main\".\"people\" WHERE \"id\" = ?1"
+    assert r.stmts[1].sql == "UPDATE \"main\".\"people\" SET \"name\" = ?1 WHERE \"id\" = ?2"
+    assert r.stmts[1].params[1] == Cell.of_int(1)
+    assert r.stmts[2].sql == "INSERT INTO \"main\".\"people\" (\"name\") VALUES (?1)"
+}
+
+test "putting the original value back unstages the edit" {
+    let s = Staged {}
+    s.set(0, 1, Cell.of_text("x"), page().cell(0, 1))
+    s.set(0, 1, Cell.of_text("Ada"), page().cell(0, 1))
+    assert s.count(2) == 0
+}
+
+test "removing an inserted row keeps the edits of the ones after it" {
+    let s = Staged { inserted: 2 }
+    s.set(2, 1, Cell.of_text("first"), .None)
+    s.set(3, 1, Cell.of_text("second"), .None)
+    s.toggle_delete(2, 2)
+    assert s.inserted == 1
+    assert s.edits.len() == 1 && s.edits[0].row == 2 && s.edits[0].value.text == "second"
+}
+
+test "rows without a key are read only, except through SQLite's rowid" {
+    let t = Relation { schema: "main", name: "log", columns: [Column { name: "RowID" }] }
+    assert t.row_key(.Sqlite) == .Rowid("_rowid_")
+    assert t.row_key(.Postgres) == .None
+    assert apply_request(t, .Postgres, page(), Staged { inserted: 1 }) is .None
+}

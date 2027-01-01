@@ -1,0 +1,21 @@
+/// remon-db: a desktop database client for SQLite and PostgreSQL.
+/// `ffi` compiles `native/remon_db.c`, which drives the system's libsqlite3 and libpq.
+Package {
+    name: "remon"
+    version: "0.1.0"
+    entry: "remon.main"
+    deps: [
+        Dep { name: "motion", source: .Blood },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["remon_db_*"]
+        common: Link {
+            c_sources: ["native/remon_db.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["sqlite3", "pq"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

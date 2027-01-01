@@ -1,0 +1,831 @@
+/// Every change to the application state. Database work is queued as jobs and runs one at a time
+/// on the driver's thread; `Poll` picks up the results.
+namespace remon
+
+priv const POLL_MS: i64 = 8
+priv const QUERY_ROWS: u64 = 10_000
+
+pub fn App.start(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    a.config = config_dir()
+    a.home = std.sys.Env.var("HOME") ?? "/"
+    if Store.load(a.config) is .Some(s) { a.store = s.clone() }
+    else {
+        a.form.error = "Cannot read ${a.config}/state.json, so nothing is remembered this time."
+        a.config = ""
+    }
+    a.browse(a.home)
+}
+
+pub fn update(mut a: App, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs, std.sys.Clock } {
+    if is_work(msg) { a.keep() }
+    match msg {
+        .Poll => a.poll(mut c)
+        .Kind(d) => { a.form.fields.kind = if d is .Sqlite { "sqlite" } else { "postgres" }; a.form.error = "" }
+        .FormPath(s) => a.form.fields.path = s.clone()
+        .FormHost(s) => a.form.fields.host = s.clone()
+        .FormPort(s) => a.form.fields.port = s.clone()
+        .FormUser(s) => a.form.fields.user = s.clone()
+        .FormDatabase(s) => a.form.fields.database = s.clone()
+        .FormPassword(s) => a.form.password = s.clone()
+        .Browse(dir) => a.browse(dir)
+        .PickFile(path) => { a.form.fields.path = path.clone(); a.connect(false, mut c) }
+        .Connect { create } => a.connect(create, mut c)
+        .OpenSaved(i) => {
+            if a.store.saved.get_cloned(i) is .Some(s) {
+                a.form.fields = s
+                a.form.password = ""
+                a.connect(false, mut c)
+            }
+        }
+        .Forget(i) => { let _ = try a.store.saved.remove(i); a.persist() }
+        .Disconnect => {
+            if a.in_tx || a.has_staged() { a.dialog = .Disconnect } else { a.disconnect() }
+        }
+        .Cancel => a.session.cancel()
+        .Refresh => a.refresh(mut c)
+        .Side(s) => a.side = s
+        .SideFilter(s) => a.side_filter = s.clone()
+        .Expand(name) => {
+            if a.expanded.contains(name) {
+                a.expanded = a.expanded.filter { x => x != name }
+            } else { a.expanded.push(name.clone()) }
+        }
+        .OpenTable(i) => a.open_table(i, mut c)
+        .OpenHistory(i) => {
+            if a.store.history.get_cloned(i) is .Some(h) { a.new_query(h.sql, mut c) }
+        }
+        .NewQuery => a.new_query("", mut c)
+        .SelectTab(id) => {
+            // A click on the tab that is already open keeps it.
+            if id == a.active { a.keep() }
+            a.select_tab(id, mut c)
+        }
+        .NextTab => {
+            if a.active_index() is .Some(i) { a.select_tab(a.tabs[(i + 1) % a.tabs.len()].id, mut c) }
+        }
+        .CloseTab(id) => {
+            if a.tab_index(id) is .Some(i) {
+                if a.tabs[i].staged.is_dirty() { a.dialog = .CloseTab(id) } else { a.close_tab(id) }
+            }
+        }
+        .Edit { cmd, lines, cols } => a.edit(cmd, lines, cols)
+        .Paste { .. } | .PastePassword => ()
+        .Run { all } => a.run(all, mut c)
+        .CompletionMove(by) => {
+            if a.active_index() is .Some(i) && a.tabs[i].completion is .Some(x) {
+                let n = x.items.len()
+                let to = if by < 0 { (x.picked + n - 1) % n } else { (x.picked + 1) % n }
+                a.tabs[i].completion = .Some(Completion { items: x.items.clone(), picked: to })
+            }
+        }
+        .CompletionPick(k) => {
+            if a.active_index() is .Some(i) && a.tabs[i].completion is .Some(x) {
+                if x.items.get_cloned(k) is .Some(word) {
+                    let from = a.tabs[i].editor.word_start()
+                    a.tabs[i].editor.replace(from, a.tabs[i].editor.caret, word)
+                }
+                a.tabs[i].completion = .None
+            }
+            c.focus(editor_id())
+        }
+        .CompletionClose => if a.active_index() is .Some(i) { a.tabs[i].completion = .None }
+        .ShowSet(k) => {
+            if a.active_index() is .Some(i) && k < a.tabs[i].sets.len() {
+                a.tabs[i].shown = k
+                a.tabs[i].grid = Grid { widths: fit_columns(a.tabs[i].sets[k]) }
+            }
+        }
+        .Grid { cmd, rows, width } => a.grid(cmd, rows, width, mut c)
+        .ResizeColumn { col, by, start } => {
+            if a.active_index() is .Some(i) && col < a.tabs[i].grid.widths.len() {
+                if start { a.tabs[i].grid.resize_from = a.tabs[i].grid.widths[col] }
+                a.tabs[i].grid.widths[col] = std.num.clamp(a.tabs[i].grid.resize_from + by, 48.0, 900.0)
+            }
+        }
+        .CellText(s) => if a.active_index() is .Some(i) { a.tabs[i].grid.editing = .Some(s.clone()) }
+        .CellCommit { down } => a.commit_cell(down, mut c)
+        .CellCancel => {
+            if a.active_index() is .Some(i) { a.tabs[i].grid.editing = .None }
+            c.focus(grid_id())
+        }
+        .CellNull => {
+            if a.active_index() is .Some(i) {
+                let why = a.tabs[i].locked(a.tabs[i].grid.col)
+                if why != "" { a.say(why, .Info, mut c) }
+                else {
+                    a.tabs[i].grid.editing = .None
+                    a.stage(i, Cell.null())
+                }
+            }
+            c.focus(grid_id())
+        }
+        .CellSave => {
+            if a.active_index() is .Some(i) {
+                let original = a.tabs[i].value(a.tabs[i].grid.row, a.tabs[i].grid.col)
+                a.stage(i, if original is .Some(o) { typed_cell(a.cell_editor.text, .Some(o)) } else { Cell.of_text(a.cell_editor.text) })
+            }
+            a.dialog = .None
+            c.focus(grid_id())
+        }
+        .CopyCell => {
+            if a.active_index() is .Some(i) && a.tabs[i].value(a.tabs[i].grid.row, a.tabs[i].grid.col) is .Some(x) {
+                a.clip = .Some(x.text.clone())
+                a.say("Copied the value", .Info, mut c)
+            }
+        }
+        .CopyRow => {
+            if a.active_index() is .Some(i) && a.tabs[i].shown < a.tabs[i].sets.len() {
+                a.clip = .Some(row_json(a.tabs[i], a.tabs[i].grid.row))
+                a.say("Copied the row as JSON", .Info, mut c)
+            }
+        }
+        .AddRow { rows } => a.add_row(rows, mut c)
+        .DeleteRow => {
+            if a.active_index() is .Some(i) && a.tabs[i].rows() > 0 {
+                let why = a.tabs[i].locked(a.tabs[i].first_col())
+                if a.tabs[i].kind is .Data && a.tabs[i].key != RowKey.None {
+                    let n = a.tabs[i].sets[0].rows
+                    a.tabs[i].staged.toggle_delete(a.tabs[i].grid.row, n)
+                    let left = a.tabs[i].rows()
+                    if a.tabs[i].grid.row >= left && left > 0 { a.tabs[i].grid.row = left - 1 }
+                } else { a.say(why, .Info, mut c) }
+            }
+        }
+        .Apply => a.apply(mut c)
+        .Discard => {
+            if a.active_index() is .Some(i) {
+                a.tabs[i].staged = Staged {}
+                a.tabs[i].grid.editing = .None
+                let n = a.tabs[i].rows()
+                if a.tabs[i].grid.row >= n { a.tabs[i].grid.row = if n > 0 { n - 1 } else { 0 } }
+                if a.tabs[i].grid.top >= n { a.tabs[i].grid.top = 0 }
+            }
+            c.focus(grid_id())
+        }
+        .SortBy(col) => {
+            if a.active_index() is .Some(i) && a.may_reload(i, mut c) && col < a.tabs[i].col_count() {
+                let name = a.tabs[i].sets[0].columns[col].clone()
+                let next: Option<Sort> = match a.tabs[i].page.sort {
+                    .Some(s) if s.column == name => if s.desc { .None } else { .Some(Sort { column: name, desc: true }) }
+                    _ => .Some(Sort { column: name })
+                }
+                a.tabs[i].page.sort = next
+                a.tabs[i].page.offset = 0
+                a.load_page(i, false, mut c)
+            }
+        }
+        .View(view) => {
+            if a.active_index() is .Some(i) {
+                a.tabs[i].view = view
+                if view is .Structure {
+                    a.enqueue(.Structure(a.tabs[i].id), structure_request(a.dialect, a.tabs[i].rel), mut c)
+                }
+            }
+        }
+        .PageBy(by) => {
+            if a.active_index() is .Some(i) && a.may_reload(i, mut c) {
+                let step = a.tabs[i].page.limit
+                let at = a.tabs[i].page.offset
+                let to = if by < 0 { if at > step { at - step } else { 0 } } else { at + step }
+                let past = by > 0 && (a.tabs[i].total is .Some(n) && to >= n)
+                if to != at && !past {
+                    a.tabs[i].page.offset = to
+                    a.load_page(i, false, mut c)
+                }
+            }
+        }
+        .PickColumn(k) => { if a.active_index() is .Some(i) { a.tabs[i].filter_col = k }; a.menu = .None }
+        .PickOp(k) => {
+            if a.active_index() is .Some(i) && k < FILTER_OPS.len() { a.tabs[i].filter_op = FILTER_OPS[k] }
+            a.menu = .None
+        }
+        .FilterText(s) => if a.active_index() is .Some(i) { a.tabs[i].filter_text = s.clone() }
+        .FilterMode => {
+            if a.active_index() is .Some(i) {
+                a.tabs[i].filter_sql = !a.tabs[i].filter_sql
+                a.tabs[i].filter_text = ""
+            }
+        }
+        .ApplyFilter => a.apply_filter(false, mut c)
+        .ClearFilter => a.apply_filter(true, mut c)
+        .OpenMenu(m) => a.menu = if a.menu == m { Menu.None } else { m }
+        .AskExport(format) => {
+            a.menu = .None
+            if a.active_index() is .Some(i) {
+                let name = a.tabs[i].title.replace("/", "-").replace(" ", "-")
+                a.dialog = .Export { format, path: "${a.home}/$name.${format.extension()}" }
+            }
+        }
+        .ExportPath(p) => if a.dialog is .Export { format, .. } { a.dialog = .Export { format, path: p.clone() } }
+        .ExportNow => a.export(mut c)
+        .Confirm => {
+            match a.dialog.clone() {
+                .CloseTab(id) => a.close_tab(id)
+                .Disconnect => a.disconnect()
+                _ => ()
+            }
+            a.dialog = .None
+        }
+        .Dismiss => {
+            if a.dialog != Dialog.None { a.dialog = .None } else { a.menu = .None }
+        }
+        .HideToast(seq) => if a.toast is .Some(t) && t.seq == seq { a.toast = .None }
+        .Commit => a.enqueue(.Transaction, Request.sql("COMMIT"), mut c)
+        .Rollback => a.enqueue(.Transaction, Request.sql("ROLLBACK"), mut c)
+        .Theme => { a.store.light = !a.store.light; a.persist() }
+        .Inspector => a.inspector = !a.inspector
+        .Quit => { a.session.close(); c.quit() }
+    }
+}
+
+/// Whether a message means the person is working in the open table, not only looking at it.
+/// Scrolling and selecting cells are looking.
+priv fn is_work(m: Msg) -> bool {
+    match m {
+        .Grid { cmd, .. } => cmd is .Edit | .Replace(_)
+        .ResizeColumn { .. } | .CellNull | .AddRow { .. } | .DeleteRow => true
+        .SortBy(_) | .View(_) | .PageBy(_) => true
+        .PickColumn(_) | .PickOp(_) | .FilterText(_) | .FilterMode | .ApplyFilter => true
+        .AskExport(_) => true
+        _ => false
+    }
+}
+
+priv fn App.keep(mut a: App) { if a.active_index() is .Some(i) { a.tabs[i].kept = true } }
+
+// ---- Jobs ----
+
+fn App.enqueue(mut a: App, job: Job, request: Request, mut c: ui.Cmds<Msg>) needs { Native } {
+    a.set_busy(job, true)
+    a.queue.push(Queued { job: job.clone(), request: request.clone() })
+    a.advance(mut c)
+}
+
+priv fn App.advance(mut a: App, mut c: ui.Cmds<Msg>) needs { Native } {
+    if a.job is .Some(_) || a.queue.len() == 0 { return }
+    let next = a.queue[0].clone()
+    let rest: Vec<Queued> = []
+    for i in 1..a.queue.len() { rest.push(a.queue[i].clone()) }
+    a.queue = rest
+    if a.session.submit(next.request) {
+        a.job = .Some(next.job.clone())
+        a.polls = 0
+        c.after(std.time.millis(POLL_MS), .Poll)
+    } else {
+        a.set_busy(next.job, false)
+        a.say("The database connection is not available.", .Bad, mut c)
+    }
+}
+
+fn job_tab(j: Job) -> u64 {
+    match j {
+        .Page(id) => id
+        .Structure(id) => id
+        .Query { tab, .. } => tab
+        .Apply(id) => id
+        _ => 0
+    }
+}
+
+priv fn App.set_busy(mut a: App, j: Job, on: bool) {
+    if a.tab_index(job_tab(j)) is .Some(i) { a.tabs[i].busy = on }
+    if j is .Schema { .. } { a.loading_schema = on }
+}
+
+priv fn App.poll(mut a: App, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    let job = a.job.clone() ?? return
+    let .Some(reply) = a.session.poll() else {
+        a.polls += 1
+        c.after(std.time.millis(POLL_MS), .Poll)
+        return
+    }
+    a.job = .None
+    a.set_busy(job, false)
+    a.in_tx = reply.in_tx
+    a.finish(job, reply, mut c)
+    a.advance(mut c)
+}
+
+priv fn App.finish(mut a: App, job: Job, reply: Reply, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    match job {
+        .Connect => {
+            if !reply.ok {
+                a.session.close()
+                a.form.error = reply.error.clone()
+                return
+            }
+            a.connected = true
+            a.form.password = ""
+            a.store.remember(a.current)
+            a.persist()
+            a.enqueue(.Schema { views: true }, schema_request(a.dialect, true), mut c)
+        }
+        .Schema { views } => {
+            if reply.ok && reply.sets.len() > 0 {
+                a.schema = read_schema(reply.sets[0])
+                a.collect_words()
+            } else if views {
+                // One broken view fails the query, so try again without their columns.
+                a.enqueue(.Schema { views: false }, schema_request(a.dialect, false), mut c)
+            } else { a.say(reply.error, .Bad, mut c) }
+        }
+        .Page(id) => {
+            let i = a.tab_index(id) ?? return
+            a.tabs[i].micros = reply.micros
+            a.tabs[i].error = reply.error.clone()
+            if !reply.ok || reply.sets.len() == 0 { return }
+            let set = reply.sets[0].clone()
+            // Keep the widths the user may have set, unless the columns changed.
+            let same = a.tabs[i].sets.len() > 0 && a.tabs[i].sets[0].columns == set.columns
+            if !same { a.tabs[i].grid.widths = fit_columns(set) }
+            a.tabs[i].sets = [set]
+            a.tabs[i].staged = Staged {}
+            let first = a.tabs[i].first_col()
+            let n = a.tabs[i].rows()
+            a.tabs[i].grid.editing = .None
+            if a.tabs[i].grid.row >= n { a.tabs[i].grid.row = 0 }
+            if a.tabs[i].grid.top >= n { a.tabs[i].grid.top = 0 }
+            a.tabs[i].grid.left = std.num.max(a.tabs[i].grid.left, first)
+            a.tabs[i].grid.col = std.num.max(a.tabs[i].grid.col, first)
+        }
+        .Count(id) => {
+            let i = a.tab_index(id) ?? return
+            if reply.ok && reply.sets.len() > 0 {
+                let n: Option<u64> = try std.num.parse_u64(reply.sets[0].text(0, 0))
+                a.tabs[i].total = n
+            }
+        }
+        .Structure(id) => {
+            let i = a.tab_index(id) ?? return
+            if reply.ok { a.tabs[i].structure = reply.sets.clone() } else { a.say(reply.error, .Bad, mut c) }
+        }
+        .Query { tab, base, sql } => {
+            if changes_schema(sql) { a.enqueue(.Schema { views: true }, schema_request(a.dialect, true), mut c) }
+            let i = a.tab_index(tab) ?? return
+            a.tabs[i].micros = reply.micros
+            a.tabs[i].error = reply.error.clone()
+            a.tabs[i].sets = reply.sets.clone()
+            a.tabs[i].ran = true
+            // Show the last set with rows: it is usually what a script was run for.
+            let shown: u64 = 0
+            for k in 0..reply.sets.len() { if reply.sets[k].has_rows { shown = k } }
+            a.tabs[i].shown = shown
+            a.tabs[i].grid = Grid {}
+            if shown < reply.sets.len() { a.tabs[i].grid.widths = fit_columns(reply.sets[shown]) }
+            if reply.error_at is .Some(at) { a.tabs[i].editor.place(base + at, false) }
+        }
+        .Apply(id) => {
+            let i = a.tab_index(id) ?? return
+            if !reply.ok {
+                a.say("Nothing was changed. ${reply.error}", .Bad, mut c)
+                return
+            }
+            let n = a.tabs[i].staged.count(a.tabs[i].sets[0].rows)
+            a.tabs[i].staged = Staged {}
+            a.say(if a.in_tx { "Saved ${plural(n, "change")} inside the open transaction" } else { "Saved ${plural(n, "change")}" }, .Good, mut c)
+            a.load_page(i, true, mut c)
+        }
+        .Export { path, format } => {
+            if !reply.ok || reply.sets.len() == 0 { a.say(reply.error, .Bad, mut c); return }
+            a.write_export(reply.sets[0], path, format, mut c)
+        }
+        .Transaction => {
+            if !reply.ok { a.say(reply.error, .Bad, mut c); return }
+            a.say("Transaction finished", .Good, mut c)
+            a.refresh(mut c)
+        }
+    }
+}
+
+// ---- Connections ----
+
+priv fn App.connect(mut a: App, create: bool, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    if a.job is .Some(_) { return }
+    let f = a.form.fields.clone()
+    let sqlite = f.kind == "sqlite"
+    if sqlite {
+        let path = f.path.trim().clone()
+        if path.starts_with("~/") { path = "${a.home}${path[1..]}" }
+        if path == "" { a.form.error = "Choose a database file, or type its path."; return }
+        if create && (std.sys.Fs.exists(path) ?? false) {
+            a.form.error = "$path already exists. Use Open instead."
+            return
+        }
+        f.path = path
+    }
+    a.form.fields = f.clone()
+    a.form.error = ""
+    a.dialect = if sqlite { .Sqlite } else { .Postgres }
+    a.current = f.clone()
+    let target = f.target(a.form.password)
+    a.session = Session.open(a.dialect, target, create)
+    if !a.session.is_open() { a.form.error = "Could not start the database driver."; return }
+    a.job = .Some(.Connect)
+    c.after(std.time.millis(POLL_MS), .Poll)
+}
+
+priv fn App.disconnect(mut a: App) needs { Native } {
+    a.session.close()
+    a.connected = false
+    a.job = .None
+    a.queue = []
+    a.tabs = []
+    a.schema = []
+    a.words = []
+    a.expanded = []
+    a.side_filter = ""
+    a.side = .Tables
+    a.in_tx = false
+    a.loading_schema = false
+    a.menu = .None
+    a.dialog = .None
+}
+
+priv fn App.has_staged(a: App) -> bool {
+    for t in a.tabs { if t.staged.is_dirty() { return true } }
+    false
+}
+
+priv fn is_database(name: str) -> bool {
+    let n = lower(name)
+    for ext in [".db", ".sqlite", ".sqlite3", ".db3", ".s3db", ".sl3"] { if n.ends_with(ext) { return true } }
+    false
+}
+
+/// Lists the folders and database files of `dir` for the file picker.
+fn App.browse(mut a: App, dir: str) needs { std.sys.Fs } {
+    let found = try { std.sys.Fs.list(dir)? } catch { _ => { a.form.error = "Cannot open $dir"; return } }
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for e in found {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { dirs.push(e.name.clone()) }
+        else if is_database(e.name) { files.push(e.name.clone()) }
+    }
+    dirs.sort()
+    files.sort()
+    let out: Vec<Entry> = []
+    for n in files { out.push(Entry { name: n.clone(), is_dir: false }) }
+    for n in dirs { out.push(Entry { name: n.clone(), is_dir: true }) }
+    a.form.dir = dir.clone()
+    a.form.entries = out
+}
+
+priv fn App.persist(a: App) needs { std.sys.Fs } {
+    if a.config != "" { let _ = a.store.save(a.config) }
+}
+
+fn App.say(mut a: App, text: str, tone: Tone, mut c: ui.Cmds<Msg>) {
+    if text == "" { return }
+    a.toast_seq += 1
+    a.toast = .Some(Toast { text: text.clone(), tone, seq: a.toast_seq })
+    c.after(std.time.millis(if tone is .Bad { 9000 } else { 2600 }), .HideToast(a.toast_seq))
+}
+
+// ---- Tabs ----
+
+priv fn App.add_tab(mut a: App, move t: Tab) -> u64 {
+    let id = a.next_id
+    a.next_id += 1
+    t.id = id
+    a.tabs.push(move t)
+    a.active = id
+    a.menu = .None
+    id
+}
+
+priv fn App.new_query(mut a: App, sql: str, mut c: ui.Cmds<Msg>) {
+    let n: u64 = 1
+    for t in a.tabs { if t.kind is .Query { n += 1 } }
+    let _ = a.add_tab(Tab { id: 0, kind: .Query, title: "Query $n", editor: Editor.new(sql) })
+    c.focus(editor_id())
+}
+
+priv fn App.select_tab(mut a: App, id: u64, mut c: ui.Cmds<Msg>) {
+    a.active = id
+    a.menu = .None
+    if a.active_index() is .Some(i) {
+        c.focus(if a.tabs[i].kind is .Query { editor_id() } else { grid_id() })
+    }
+}
+
+priv fn is_for(j: Job, id: u64) -> bool { job_tab(j) == id || j == Job.Count(id) }
+
+/// Forgets the work that was only for tab `id`, and stops it if it is running.
+priv fn App.drop_jobs(mut a: App, id: u64) needs { Native } {
+    // Cancelling inside an open transaction would abort it on PostgreSQL.
+    if !a.in_tx && a.job is .Some(j) && is_for(j, id) { a.session.cancel() }
+    a.queue = a.queue.filter { q => !is_for(q.job, id) }
+}
+
+priv fn App.close_tab(mut a: App, id: u64) needs { Native } {
+    let i = a.tab_index(id) ?? return
+    a.drop_jobs(id)
+    let _ = try a.tabs.remove(i)
+    if a.active == id && a.tabs.len() > 0 { a.active = a.tabs[std.num.min(i, a.tabs.len() - 1)].id }
+}
+
+/// Shows a table. It takes the place of a table nobody worked in, so looking through a database
+/// does not pile up tabs. Opening the table that is already showing keeps its tab.
+priv fn App.open_table(mut a: App, i: u64, mut c: ui.Cmds<Msg>) needs { Native } {
+    let rel = a.schema.get_cloned(i) ?? return
+    let spare: Option<u64> = .None
+    for k in 0..a.tabs.len() {
+        if !(a.tabs[k].kind is .Data) { continue }
+        if a.tabs[k].rel.schema == rel.schema && a.tabs[k].rel.name == rel.name {
+            let id = a.tabs[k].id
+            if id == a.active { a.keep() }
+            a.select_tab(id, mut c)
+            return
+        }
+        if !a.tabs[k].kept && !a.tabs[k].staged.is_dirty() { spare = .Some(k) }
+    }
+    let key = rel.row_key(a.dialect)
+    let fresh = Tab { id: 0, kind: .Data, title: rel.title(), rel, key }
+    let at = a.tabs.len()
+    if spare is .Some(k) {
+        // The new id keeps late results of the old table out.
+        a.drop_jobs(a.tabs[k].id)
+        fresh.id = a.next_id
+        a.next_id += 1
+        a.active = fresh.id
+        a.menu = .None
+        a.tabs[k] = move fresh
+        at = k
+    } else { let _ = a.add_tab(move fresh) }
+    a.load_page(at, true, mut c)
+    c.focus(grid_id())
+}
+
+/// Loads the tab's page again; `count` also counts its rows.
+fn App.load_page(mut a: App, i: u64, count: bool, mut c: ui.Cmds<Msg>) needs { Native } {
+    let id = a.tabs[i].id
+    a.enqueue(.Page(id), page_request(a.tabs[i].rel, a.dialect, a.tabs[i].page), mut c)
+    if count {
+        a.tabs[i].total = .None
+        a.enqueue(.Count(id), count_request(a.tabs[i].rel, a.dialect, a.tabs[i].page.filter), mut c)
+    }
+}
+
+/// Reloading would lose staged edits, so it waits for them to be applied or discarded.
+priv fn App.may_reload(mut a: App, i: u64, mut c: ui.Cmds<Msg>) -> bool {
+    if !(a.tabs[i].kind is .Data) { return false }
+    if a.tabs[i].staged.is_dirty() {
+        a.say("Save or discard your changes first.", .Info, mut c)
+        return false
+    }
+    true
+}
+
+priv fn App.refresh(mut a: App, mut c: ui.Cmds<Msg>) needs { Native } {
+    if !a.connected { return }
+    a.enqueue(.Schema { views: true }, schema_request(a.dialect, true), mut c)
+    if a.active_index() is .Some(i) && a.tabs[i].kind is .Data && a.may_reload(i, mut c) {
+        a.load_page(i, true, mut c)
+        if a.tabs[i].view is .Structure {
+            a.enqueue(.Structure(a.tabs[i].id), structure_request(a.dialect, a.tabs[i].rel), mut c)
+        }
+    }
+}
+
+priv fn App.apply_filter(mut a: App, clear: bool, mut c: ui.Cmds<Msg>) needs { Native } {
+    let i = a.active_index() ?? return
+    if !a.may_reload(i, mut c) { return }
+    if clear { a.tabs[i].filter_text = "" }
+    let text = a.tabs[i].filter_text.clone()
+    let next: Filter = if clear { .None }
+        else if a.tabs[i].filter_sql { if text.trim() == "" { .None } else { .Sql(text) } }
+        else if text == "" && a.tabs[i].filter_op.takes_value() { .None }
+        else if a.tabs[i].filter_col < a.tabs[i].rel.columns.len() {
+            .Column { name: a.tabs[i].rel.columns[a.tabs[i].filter_col].name.clone(), op: a.tabs[i].filter_op, value: text }
+        } else { .None }
+    a.tabs[i].page.filter = next
+    a.tabs[i].page.offset = 0
+    a.load_page(i, true, mut c)
+}
+
+// ---- The SQL editor ----
+
+priv fn App.edit(mut a: App, cmd: EditCmd, lines: u64, cols: u64) {
+    if a.dialog is .Cell {
+        let _ = edit_text(mut a.cell_editor, cmd, lines, cols, mut a.clip)
+        return
+    }
+    let i = a.active_index() ?? return
+    let typed = edit_text(mut a.tabs[i].editor, cmd, lines, cols, mut a.clip)
+    a.tabs[i].completion = if typed { complete(a.tabs[i].editor, a.words) } else { .None }
+}
+
+/// Applies one editor command. True when it typed a word character, which offers completions.
+priv fn edit_text(mut e: Editor, cmd: EditCmd, lines: u64, cols: u64, mut clip: Option<str>) -> bool {
+    let typed = false
+    match cmd {
+        .Type(s) => { e.insert(s); typed = s.len() > 0 && is_word(s.byte(s.len() - 1)) && char_count(s) == 1 }
+        .Newline => e.newline()
+        .Delete(m) => e.delete(m)
+        .Go { to, select } => e.go(to, select, if lines > 1 { lines - 1 } else { 1 })
+        .Click { line, col, select, word } => {
+            let at = e.offset(line, col)
+            if word { e.select_word(at) } else { e.place(at, select) }
+            e.dragging = !word
+        }
+        .Release => { e.dragging = false; return false }
+        .Wheel(by) => { e.scroll(by); return false }
+        .SelectAll => { e.select_all(); return false }
+        .Undo => e.undo()
+        .Redo => e.redo()
+        .Copy => { if e.selected() != "" { clip = .Some(e.selected()) }; return false }
+        .Cut => if e.selected() != "" { clip = .Some(e.selected()); e.delete(.Left) }
+    }
+    e.reveal(lines, cols)
+    typed
+}
+
+/// Words that continue the one being typed: names from the schema first, then keywords.
+pub fn complete(e: Editor, words: Vec<str>) -> Option<Completion> {
+    let from = e.word_start()
+    let prefix = lower(e.text[from..e.caret].clone())
+    if char_count(prefix) < 2 || is_digit(prefix.byte(0)) { return .None }
+    let items: Vec<str> = []
+    for w in words {
+        if items.len() >= 8 { break }
+        if lower(w).starts_with(prefix) { items.push(w.clone()) }
+    }
+    // Keywords follow the case being typed.
+    let upper = e.text.byte(from) >= 'A' && e.text.byte(from) <= 'Z'
+    for k in KEYWORDS.trim().split(" ") {
+        if items.len() >= 8 { break }
+        if k.starts_with(prefix) { items.push(if upper { std.text.ascii_upper_str(k).clone() } else { k.clone() }) }
+    }
+    if items.len() == 0 || (items.len() == 1 && lower(items[0]) == prefix) { return .None }
+    .Some(Completion { items })
+}
+
+/// The names offered as completions, quoted where SQL needs it.
+priv fn App.collect_words(mut a: App) {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<str> = []
+    for r in a.schema { if seen.insert(r.name.clone()) { out.push(plain_ident(r.name)) } }
+    for r in a.schema { for col in r.columns { if seen.insert(col.name.clone()) { out.push(plain_ident(col.name)) } } }
+    a.words = out
+}
+
+/// The name as it can be typed: bare when it is a lower case word, quoted otherwise.
+pub fn plain_ident(name: str) -> str {
+    let bare = name.len() > 0 && !is_digit(name.byte(0)) && !is_keyword(name)
+    for i in 0..name.len() { if !is_word(name.byte(i)) || (name.byte(i) >= 'A' && name.byte(i) <= 'Z') { bare = false } }
+    if bare { name.clone() } else { quote_ident(name) }
+}
+
+priv fn App.run(mut a: App, all: bool, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs, std.sys.Clock } {
+    let i = a.active_index() ?? return
+    if !(a.tabs[i].kind is .Query) || a.tabs[i].busy { return }
+    let (from, to) = a.tabs[i].editor.selection()
+    if all { from = 0; to = a.tabs[i].editor.text.len() }
+    else if from == to {
+        let (x, y) = statement_at(a.tabs[i].editor.text, from)
+        from = x
+        to = y
+    }
+    let sql = a.tabs[i].editor.text[from..to].clone()
+    if sql.trim() == "" { return }
+    a.tabs[i].completion = .None
+    a.store.log(sql, a.current.title(), std.time.format_rfc3339(std.sys.Clock.wall()))
+    a.persist()
+    let request = Request { stmts: [Stmt { sql: sql.clone() }], max_rows: QUERY_ROWS }
+    a.enqueue(.Query { tab: a.tabs[i].id, base: from, sql }, request, mut c)
+}
+
+// ---- The grid ----
+
+priv fn App.grid(mut a: App, cmd: GridCmd, rows: u64, width: f32, mut c: ui.Cmds<Msg>) {
+    let i = a.active_index() ?? return
+    let n = a.tabs[i].rows()
+    let first = a.tabs[i].first_col()
+    let cols = a.tabs[i].col_count()
+    if cols == 0 { return }
+    match cmd {
+        .Select { row, col } => {
+            if a.tabs[i].grid.editing is .Some(_) { a.commit_cell(false, mut c) }
+            if n == 0 { return }
+            a.tabs[i].grid.row = std.num.min(row, n - 1)
+            a.tabs[i].grid.col = std.num.clamp(col, first, cols - 1)
+            a.tabs[i].grid.reveal(rows, width, first)
+        }
+        .Move { rows: dr, cols: dc } => {
+            if n == 0 { return }
+            a.tabs[i].grid.row = shift(a.tabs[i].grid.row, dr, n - 1)
+            a.tabs[i].grid.col = std.num.max(shift(a.tabs[i].grid.col, dc, cols - 1), first)
+            a.tabs[i].grid.reveal(rows, width, first)
+        }
+        .Wheel { dx, dy } => {
+            // Rows and columns scroll whole; the remainder carries over so slow trackpads work.
+            let y = a.tabs[i].grid.wheel + dy
+            let step = std.f32.trunc(y / ROW_H)
+            a.tabs[i].grid.wheel = y - step * ROW_H
+            a.tabs[i].grid.top = shift(a.tabs[i].grid.top, step.to_i64(), if n > rows { n - rows } else { 0 })
+            if dx > 4.0 || dx < -4.0 {
+                let left = shift(a.tabs[i].grid.left, if dx > 0.0 { 1 } else { -1 }, cols - 1)
+                a.tabs[i].grid.left = std.num.max(left, first)
+            }
+        }
+        .Edit => a.begin_edit(i, .None, mut c)
+        .Replace(s) => a.begin_edit(i, .Some(s.clone()), mut c)
+    }
+}
+
+priv fn App.begin_edit(mut a: App, i: u64, with: Option<str>, mut c: ui.Cmds<Msg>) {
+    if a.tabs[i].rows() == 0 { return }
+    let why = a.tabs[i].locked(a.tabs[i].grid.col)
+    if why != "" { a.say(why, .Info, mut c); return }
+    let row = a.tabs[i].grid.row
+    let old = a.tabs[i].value(row, a.tabs[i].grid.col)
+    if old is .Some(x) && x.tag is .Blob { a.say("Binary values cannot be edited here.", .Info, mut c); return }
+    let text = if old is .Some(x) { x.text.clone() } else { "" }
+    // A one-line field would flatten line breaks and tabs, so such values get a dialog.
+    if text.contains("\n") || text.contains("\t") || text.contains("\r") {
+        a.cell_editor = Editor.new(text)
+        a.cell_editor.place(0, false)
+        a.dialog = .Cell
+        c.focus(cell_editor_id())
+        return
+    }
+    a.tabs[i].grid.editing = .Some(if with is .Some(w) { w.clone() } else { text })
+    c.focus(cell_field_id())
+}
+
+priv fn App.stage(mut a: App, i: u64, value: Cell) {
+    let row = a.tabs[i].grid.row
+    let col = a.tabs[i].grid.col
+    let original: Option<Cell> = if a.tabs[i].sets[0].cell(row, col) is .Some(x) && row < a.tabs[i].sets[0].rows { .Some(x.to_owned()) } else { .None }
+    if original is .Some(o) { a.tabs[i].staged.set(row, col, value, .Some(o)) }
+    else { a.tabs[i].staged.set(row, col, value, .None) }
+}
+
+priv fn App.commit_cell(mut a: App, down: bool, mut c: ui.Cmds<Msg>) {
+    let i = a.active_index() ?? return
+    let text = a.tabs[i].grid.editing.clone() ?? return
+    a.tabs[i].grid.editing = .None
+    let old = a.tabs[i].value(a.tabs[i].grid.row, a.tabs[i].grid.col)
+    // Leaving an empty field over NULL, or over a value not given yet, is not an edit.
+    let untouched = text == "" && (old is .None || (old is .Some(x) && x.tag is .Null))
+    if !untouched {
+        a.stage(i, if old is .Some(o) { typed_cell(text, .Some(o)) } else { Cell.of_text(text) })
+    }
+    if down { a.tabs[i].grid.row = shift(a.tabs[i].grid.row, 1, a.tabs[i].rows() - 1) }
+    c.focus(grid_id())
+}
+
+priv fn App.add_row(mut a: App, rows: u64, mut c: ui.Cmds<Msg>) {
+    let i = a.active_index() ?? return
+    if !(a.tabs[i].kind is .Data) || a.tabs[i].sets.len() == 0 { return }
+    if a.tabs[i].key is .None { a.say(a.tabs[i].locked(0), .Info, mut c); return }
+    a.tabs[i].staged.inserted += 1
+    let n = a.tabs[i].rows()
+    a.tabs[i].grid.row = n - 1
+    a.tabs[i].grid.top = if n > rows { n - rows } else { 0 }
+    a.tabs[i].grid.col = a.tabs[i].first_col()
+    a.tabs[i].grid.left = a.tabs[i].first_col()
+    c.focus(grid_id())
+}
+
+priv fn App.apply(mut a: App, mut c: ui.Cmds<Msg>) needs { Native } {
+    if a.active_index() is .Some(i) && a.tabs[i].grid.editing is .Some(_) { a.commit_cell(false, mut c) }
+    let i = a.active_index() ?? return
+    if !a.tabs[i].staged.is_dirty() || a.tabs[i].busy { return }
+    if apply_request(a.tabs[i].rel, a.dialect, a.tabs[i].sets[0], a.tabs[i].staged) is .Some(r) {
+        a.enqueue(.Apply(a.tabs[i].id), r, mut c)
+    } else { a.say("These rows cannot be identified, so nothing was written.", .Bad, mut c) }
+}
+
+// ---- Export ----
+
+priv fn App.export(mut a: App, mut c: ui.Cmds<Msg>) needs { Native, std.sys.Fs } {
+    let .Export { format, path } = a.dialog.clone() else { return }
+    let i = a.active_index() ?? return
+    let to = if path.starts_with("~/") { "${a.home}${path[1..]}" } else { path }
+    if std.sys.Fs.exists(to) ?? false { a.say("$to already exists. Choose another name.", .Bad, mut c); return }
+    a.dialog = .None
+    if a.tabs[i].kind is .Data {
+        a.enqueue(.Export { path: to, format }, export_request(a.tabs[i].rel, a.dialect, a.tabs[i].page), mut c)
+    } else if a.tabs[i].shown < a.tabs[i].sets.len() {
+        let set = a.tabs[i].sets[a.tabs[i].shown].clone()
+        a.write_export(set, to, format, mut c)
+    }
+}
+
+priv fn App.write_export(mut a: App, r: ResultSet, path: str, format: Format, mut c: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let ok = try { std.sys.write_text(path, export_text(r, format))?; true } catch { _ => false }
+    if !ok { a.say("Could not write $path", .Bad, mut c); return }
+    let more = if r.truncated { " The result was cut off there, so the file is not complete." } else { "" }
+    a.say("Exported ${plural(r.rows, "row")} to $path.$more", if r.truncated { .Bad } else { .Good }, mut c)
+}
+
+priv fn row_json(t: Tab, row: u64) -> str {
+    let one = ResultSet { rows: 1, has_rows: true }
+    for col in t.first_col()..t.col_count() {
+        one.columns.push(t.sets[t.shown].columns[col].clone())
+        one.cells.push(t.value(row, col) ?? Cell.null())
+    }
+    to_json(one)
+}

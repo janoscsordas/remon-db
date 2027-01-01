@@ -1,0 +1,199 @@
+/// Draws the SQL editor and turns pointer and key events into editor commands.
+namespace remon
+
+pub const LINE_H: f32 = 20.0
+priv const GUTTER: f32 = 46.0
+priv const PAD: f32 = 8.0
+priv const CODE_PT: f32 = 13.0
+
+@derive(Copy)
+priv struct Metrics { cw: f32, lines: u64, cols: u64 }
+
+priv fn edit(m: Metrics, move cmd: EditCmd) -> ui.Reply<Msg> { .Send(.Edit { cmd, lines: m.lines, cols: m.cols }) }
+
+/// What an event on the editor means. `popup` is whether completions are showing.
+priv fn editor_reply(move ev: ui.InputEvent, m: Metrics, e_top: u64, e_left: u64, dragging: bool, popup: Option<u64>) -> ui.Reply<Msg> {
+    let line = e_top + (std.num.max(ev.y - PAD, 0.0) / LINE_H).to_u64()
+    let col = e_left + (std.num.max(ev.x - GUTTER, 0.0) / m.cw + 0.5).to_u64()
+    let mods = ev.mods
+    match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            edit(m, .Click { line, col, select: mods.shift, word: clicks == 2 })
+        }
+        .Move => if dragging { edit(m, .Click { line, col, select: true, word: false }) } else { .Pass }
+        .Up { .. } | .Cancel => if dragging { edit(m, .Release) } else { .Pass }
+        .Wheel { dy, .. } => {
+            if dy == 0.0 { return .Pass }
+            let by = std.f32.round(dy / LINE_H).to_i64()
+            edit(m, .Wheel(if by == 0 { if dy > 0.0 { 1 } else { -1 } } else { by }))
+        }
+        .Text { text } => edit(m, .Type(text.clone()))
+        .Key { key, .. } => {
+            if popup is .Some(k) && !mods.cmd && !mods.shift {
+                match key {
+                    .Down => return .Send(.CompletionMove(1))
+                    .Up => return .Send(.CompletionMove(-1))
+                    .Tab | .Enter => return .Send(.CompletionPick(k))
+                    .Escape => return .Send(.CompletionClose)
+                    _ => ()
+                }
+            }
+            if key is .Char { ch } {
+                if !mods.cmd { return .Pass }
+                return match ch {
+                    'a' => edit(m, .SelectAll)
+                    'c' => edit(m, .Copy)
+                    'x' => edit(m, .Cut)
+                    'v' => .Send(.Paste { lines: m.lines, cols: m.cols })
+                    'z' => edit(m, if mods.shift { .Redo } else { .Undo })
+                    'y' => edit(m, .Redo)
+                    _ => .Pass
+                }
+            }
+            let s = mods.shift
+            match key {
+                .Enter => if mods.cmd { .Pass } else { edit(m, .Newline) }
+                .Space => edit(m, .Type(" "))
+                .Tab => if mods.cmd || s { .Pass } else { edit(m, .Type("  ")) }
+                .Backspace => edit(m, .Delete(if mods.cmd { .WordLeft } else { .Left }))
+                .Delete => edit(m, .Delete(if mods.cmd { .WordRight } else { .Right }))
+                .Left => edit(m, .Go { to: if mods.cmd { .WordLeft } else { .Left }, select: s })
+                .Right => edit(m, .Go { to: if mods.cmd { .WordRight } else { .Right }, select: s })
+                .Up => edit(m, .Go { to: .Up, select: s })
+                .Down => edit(m, .Go { to: .Down, select: s })
+                .Home => edit(m, .Go { to: if mods.cmd { .DocStart } else { .LineStart }, select: s })
+                .End => edit(m, .Go { to: if mods.cmd { .DocEnd } else { .LineEnd }, select: s })
+                .PageUp => edit(m, .Go { to: .PageUp, select: s })
+                .PageDown => edit(m, .Go { to: .PageDown, select: s })
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+priv fn token_color(p: Palette, t: Tok) -> ui.Color {
+    match t {
+        .Keyword => p.accent_ink
+        .String => p.string
+        .Number => p.number
+        .Quoted => p.quoted
+        .Comment => p.faint
+        .Punct => p.muted
+        _ => p.text
+    }
+}
+
+/// `s` without its first `skip` characters, cut to `take`.
+pub fn char_slice(s: str, skip: u64, take: u64) -> str {
+    let from: u64 = 0
+    for _ in 0..skip { if from < s.len() { from = next_char(s, from) } }
+    let to = from
+    for _ in 0..take { if to < s.len() { to = next_char(s, to) } }
+    s[from..to].clone()
+}
+
+/// The editor as node `text`, `w` by `h`. `sql` turns on highlighting.
+pub fn draw_editor(mut v: ui.View<Msg>, p: Palette, e: Editor, w: f32, h: f32, sql: bool, completion: Option<Completion>) {
+    let mono = ui.Font.sized(CODE_PT, MONO)
+    let cw = v.measure_text("00000000000000000000", mono) / 20.0
+    if cw <= 0.0 { cw = CODE_PT * 0.6 }
+    let m = Metrics {
+        cw, lines: (std.num.max(h - PAD, LINE_H) / LINE_H).to_u64()
+        cols: (std.num.max(w - GUTTER - PAD, cw) / cw).to_u64()
+    }
+    let starts = line_starts(e.text)
+    let toks: Vec<Span> = if sql { spans(e.text) } else { [Span { kind: .Word, from: 0, to: e.text.len() }] }
+    let (caret_line, caret_col) = e.line_col(e.caret)
+    let (sel_a, sel_b) = e.selection()
+    let shell = v.style(ui.Style { bg: .Some(p.bg), clip_children: true, pad: ui.Insets { top: PAD } })
+    let num = v.style(ui.Style { color: .Some(p.faint), font: ui.Font.aligned(11.0, MONO, .Right), pad: ui.Insets { right: 12.0 } })
+    let num_on = v.style(ui.Style { color: .Some(p.text), font: ui.Font.aligned(11.0, MONO, .Right), pad: ui.Insets { right: 12.0 } })
+    let picked = v.style(ui.Style { bg: .Some(p.tint(p.accent, if p.light { 0.45 } else { 0.26 })) })
+    let bar = v.style(ui.Style { bg: .Some(p.accent_ink) })
+    let inks: Vec<ui.StyleId> = []
+    for t in [Tok.Space, .Word, .Keyword, .Quoted, .String, .Number, .Comment, .Punct] {
+        inks.push(v.style(ui.Style { color: .Some(token_color(p, t)), font: mono, skip_text_measure: true }))
+    }
+    v.col("text", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: shell }) { mut v =>
+        let k: u64 = 0
+        for line in e.top..std.num.min(starts.len(), e.top + m.lines + 1) {
+            let from = starts[line]
+            let to = line_end(e.text, from)
+            v.row_ix(line - e.top, ui.Box { h: .Fixed { pt: LINE_H } }) { mut v =>
+                v.text_box("n", "${line + 1}", .Fixed { pt: GUTTER }, .Fill, if line == caret_line { num_on } else { num })
+                v.stack("code", ui.Box { h: .Fill }) { mut v =>
+                    if sel_a < sel_b && sel_a <= to && sel_b > from {
+                        let a = char_count(e.text[from..std.num.max(sel_a, from)])
+                        // A selected line break shows as half a column.
+                        let b = char_count(e.text[from..std.num.min(sel_b, to)]).to_f32() + if sel_b > to { 0.5 } else { 0.0 }
+                        let x = std.num.max(a.to_f32() - e.left.to_f32(), 0.0)
+                        let right = std.num.max(b - e.left.to_f32(), 0.0)
+                        if right > x {
+                            v.row("sel", ui.Box { h: .Fill, pad: ui.Insets { left: x * cw } }) { mut v =>
+                                v.rect("r", ui.Box { w: .Fixed { pt: (right - x) * cw }, h: .Fill, style: picked })
+                            }
+                        }
+                    }
+                    v.row("t", ui.Box { h: .Fill }) { mut v =>
+                        while k < toks.len() && toks[k].to <= from { k += 1 }
+                        let col: u64 = 0
+                        let i = k
+                        while i < toks.len() && toks[i].from < to {
+                            let piece = e.text[std.num.max(toks[i].from, from)..std.num.min(toks[i].to, to)].clone()
+                            let n = char_count(piece)
+                            let skip = if e.left > col { std.num.min(e.left - col, n) } else { 0 }
+                            let room = e.left + m.cols + 1
+                            let take = std.num.min(n - skip, if room > col + skip { room - col - skip } else { 0 })
+                            if take > 0 {
+                                v.row_ix(i, ui.Box { w: .Fixed { pt: take.to_f32() * cw }, h: .Fill }) { mut v =>
+                                    if !(toks[i].kind is .Space) {
+                                        v.text_box("s", char_slice(piece, skip, take), .Fixed { pt: take.to_f32() * cw + 2.0 }, .Fill, inks[tok_index(toks[i].kind)])
+                                    }
+                                }
+                            }
+                            col += n
+                            i += 1
+                        }
+                    }
+                    if line == caret_line && caret_col >= e.left {
+                        v.row("caret", ui.Box { h: .Fill, pad: ui.Insets { left: (caret_col - e.left).to_f32() * cw, top: 2.0, bottom: 2.0 } }) { mut v =>
+                            v.rect("c", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let popup: Option<u64> = if completion is .Some(x) { .Some(x.picked) } else { .None }
+    v.on_input { move ev => editor_reply(move ev, m, e.top, e.left, e.dragging, popup) }
+    v.describe_label(if sql { "SQL editor" } else { "Value" })
+    if completion is .Some(x) && caret_line >= e.top {
+        let word = char_count(e.text[e.word_start()..e.caret])
+        let left = GUTTER + (caret_col - std.num.min(caret_col, e.left + word)).to_f32() * cw
+        draw_completion(mut v, p, x, left, PAD + (caret_line - e.top + 1).to_f32() * LINE_H + 2.0)
+    }
+}
+
+fn tok_index(t: Tok) -> u64 {
+    match t { .Space => 0, .Word => 1, .Keyword => 2, .Quoted => 3, .String => 4, .Number => 5, .Comment => 6, .Punct => 7 }
+}
+
+priv fn draw_completion(mut v: ui.View<Msg>, p: Palette, x: Completion, left: f32, top: f32) {
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: false, bg: .Some(p.raised), border_w: 1.0, border: .Some(p.line), radius: 6.0, clip_children: true
+        shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.28, pad: ui.Insets.all(3.0)
+    })
+    v.col("complete", ui.Box { pad: ui.Insets { left, top } }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 240.0 }, style: card }) { mut v =>
+            for i in 0..x.items.len() {
+                let st = v.style(ui.Style {
+                    bg: .Some(if i == x.picked { ui.Color.over_srgb(p.raised, p.accent, if p.light { 0.4 } else { 0.2 }) } else { ui.Color.clear() }), hover_bg: .Some(p.hover)
+                    color: .Some(p.text), font: ui.Font.sized(12.0, MONO), pad: ui.Insets.xy(8.0, 0.0), radius: 4.0
+                })
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 23.0 } }) { mut v => v.button_box("w", x.items[i], .Fill, .Fill, st, .CompletionPick(i)) }
+            }
+        }
+    }
+}

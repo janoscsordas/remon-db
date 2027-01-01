@@ -1,0 +1,164 @@
+/// The screen shown until a database is open: recent connections beside a form.
+namespace remon
+
+priv const LEFT_W: f32 = 340.0
+/// The slice is cut off by the corner of the window.
+priv const SLICE: f32 = 460.0
+
+pub fn draw_connect(mut v: ui.View<Msg>, p: Palette, a: App, w: f32, h: f32) {
+    let sqlite = a.form.fields.kind == "sqlite"
+    v.row("connect", ui.Box { h: .Fill }) { mut v =>
+        draw_recent(mut v, p.grove(), a, h)
+        v.col("side", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.clamp((w - LEFT_W - 480.0) * 0.36, 24.0, 220.0), top: std.num.clamp(h * 0.10, 24.0, 90.0) } }) { mut v =>
+            v.col("form", ui.Box { w: .Fixed { pt: 480.0 }, gap: 18.0 }) { mut v =>
+                v.text("title", "Open a database", ink(mut v, p.text, 30.0, SANS_SEMIBOLD))
+                v.row("kind", ui.Box { w: .Fixed { pt: 232.0 }, gap: 4.0 }) { mut v =>
+                    segment(mut v, p, "sqlite", "SQLite", sqlite, .Kind(.Sqlite))
+                    segment(mut v, p, "postgres", "PostgreSQL", !sqlite, .Kind(.Postgres))
+                }
+                if sqlite { draw_sqlite(mut v, p, a, h) } else { draw_postgres(mut v, p, a) }
+                if a.form.error != "" {
+                    let card = v.style(ui.Style { bg: .Some(p.tint(p.bad, 0.10)), radius: 7.0, pad: ui.Insets.xy(12.0, 10.0) })
+                    v.col("error", ui.Box { style: card }) { mut v =>
+                        let n: u64 = 0
+                        for line in a.form.error.split("\n") { n += 1; v.row_ix(n, ui.Box {}) { mut v => v.text("t", line.trim().clone(), ink(mut v, p.bad, 13.0)) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_recent(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
+    let row = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 } })
+    let fruit = h >= 560.0
+    let list_h = h - 84.0 - if fruit { 290.0 } else { 10.0 }
+    v.stack("recent", ui.Box { w: .Fixed { pt: LEFT_W }, h: .Fixed { pt: h }, style: v.style(ui.Style { bg: .Some(p.bg), clip_children: true }) }) { mut v =>
+        if fruit {
+            v.col("fruit", ui.Box { pad: ui.Insets { left: -120.0, top: h - 270.0 } }) { mut v =>
+                v.decorative()
+                draw_slice(mut v, p, "slice", SLICE, SEGMENTS, -1.35)
+            }
+        }
+        v.col("over", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+            v.row("brand", ui.Box { h: .Fixed { pt: 84.0 }, align: .Center, pad: ui.Insets { left: 24.0, right: 16.0 } }) { mut v =>
+                v.text_box("name", "remon", .Fill, .Hug, ink(mut v, p.text, 24.0, SANS_SEMIBOLD))
+                draw_theme_toggle(mut v, p, a)
+            }
+            v.scroll("list", ui.Box { h: .Fixed { pt: list_h }, gap: 2.0, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
+                if a.store.saved.len() == 0 {
+                    v.col("none", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", "Databases you open are kept here, without their passwords.", ink(mut v, p.muted, 13.0)) }
+                }
+                for i in 0..a.store.saved.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 50.0 }, align: .Center, gap: 8.0, style: row }) { mut v =>
+                        v.on_click(.OpenSaved(i))
+                        v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                            v.text_box("name", a.store.saved[i].title(), .Fill, .Fixed { pt: 16.0 }, ink(mut v, p.text, 13.5, SANS_MEDIUM))
+                            v.text_box("where", short_path(a.store.saved[i].detail(), a.home), .Fill, .Fixed { pt: 14.0 }, ink(mut v, p.faint, 11.5))
+                        }
+                        icon_push(mut v, p, "x", Icon.Close, "Forget ${a.store.saved[i].title()}", p.faint, .Forget(i))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A path with the home directory as `~`, cut at the front so that its end stays readable.
+fn short_path(path: str, home: str) -> str {
+    let s = if home.len() > 1 && path.starts_with("$home/") { "~${path[home.len()..]}" } else { path.clone() }
+    let n = char_count(s)
+    if n > 38 { "…${char_slice(s, n - 37, 37)}" } else { s }
+}
+
+priv fn labelled(mut v: ui.View<Msg>, p: Palette, key: str, label: str, hint: str, value: str, send: |move str| -> Msg) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.text("l", label, ink(mut v, p.muted, 12.0))
+        v.field("f", hint, value, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: field_style(mut v, p, false, value == "") }, { move s => send(move s) })
+        v.on_key(.Enter, ui.Mods {}, .Connect { create: false })
+    }
+}
+
+priv fn draw_sqlite(mut v: ui.View<Msg>, p: Palette, a: App, h: f32) {
+    let busy = a.job is .Some(_)
+    labelled(mut v, p, "path", "Database file", "~/data/app.db", a.form.fields.path, { move s => .FormPath(s) })
+    v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+        push(mut v, p, "open", if busy { "Opening…" } else { "Open" }, .Primary, busy, .Connect { create: false })
+        push(mut v, p, "create", "Create new file", .Plain, busy, .Connect { create: true })
+    }
+    let shell = v.style(ui.Style { border_w: 1.0, border: .Some(p.line), radius: 7.0, clip_children: true })
+    let row = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pad: ui.Insets.xy(10.0, 0.0) })
+    v.col("files", ui.Box { style: shell }) { mut v =>
+        v.row("at", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 6.0, right: 10.0 } }) { mut v =>
+            icon_push(mut v, p, "up", Icon.Up, "Parent folder", p.muted, .Browse(parent_dir(a.form.dir)))
+            v.text_box("dir", short_path(a.form.dir, a.home), .Fill, .Hug, ink(mut v, p.muted, 12.5))
+        }
+        rule_h(mut v, p, "line")
+        v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min(std.num.clamp(h - 440.0, 120.0, 330.0), std.num.max(a.form.entries.len(), 1).to_f32() * 28.0 + 4.0) } }) { mut v =>
+            if a.form.entries.len() == 0 { v.text_box("none", "No folders or databases here.", .Fill, .Fixed { pt: 32.0 }, v.style(ui.Style { color: .Some(p.faint), pad: ui.Insets.xy(12.0, 0.0) })) }
+            for i in 0..std.num.min(a.form.entries.len(), 300) {
+                let e = a.form.entries[i].clone()
+                let path = if a.form.dir == "/" { "/${e.name}" } else { "${a.form.dir}/${e.name}" }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 9.0, style: row }) { mut v =>
+                    v.on_click(if e.is_dir { .Browse(path) } else { .PickFile(path) })
+                    symbol(mut v, "i", if e.is_dir { Icon.Folder } else { Icon.Database }, if e.is_dir { p.faint } else { p.accent_ink }, 13.0)
+                    v.text_box("n", e.name, .Fill, .Hug, ink(mut v, if e.is_dir { p.muted } else { p.text }, 12.5))
+                }
+            }
+        }
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let last: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { last = i } }
+    if last == 0 { "/" } else { path[..last].clone() }
+}
+
+priv fn draw_postgres(mut v: ui.View<Msg>, p: Palette, a: App) {
+    let busy = a.job is .Some(_)
+    let f = a.form.fields.clone()
+    v.row("server", ui.Box { gap: 10.0 }) { mut v =>
+        labelled(mut v, p, "host", "Host, or a postgres:// URL", "localhost", f.host, { move s => .FormHost(s) })
+        v.col("small", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v => labelled(mut v, p, "port", "Port", "5432", f.port, { move s => .FormPort(s) }) }
+    }
+    labelled(mut v, p, "db", "Database", "postgres", f.database, { move s => .FormDatabase(s) })
+    v.row("who", ui.Box { gap: 10.0 }) { mut v =>
+        labelled(mut v, p, "user", "User", "postgres", f.user, { move s => .FormUser(s) })
+        v.col("pass", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("l", "Password", ink(mut v, p.muted, 12.0))
+            draw_password(mut v, p, a.form.password)
+        }
+    }
+    v.text("note", "The password is not saved. A ~/.pgpass file works too.", ink(mut v, p.faint, 12.0))
+    v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+        push(mut v, p, "open", if busy { "Connecting…" } else { "Connect" }, .Primary, busy, .Connect { create: false })
+    }
+}
+
+/// The toolkit's field has no hidden mode, so this one only ever draws dots.
+priv fn draw_password(mut v: ui.View<Msg>, p: Palette, value: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(if p.light { p.bg } else { p.panel }), border_w: 1.0, border: .Some(p.line), hover_border: .Some(p.faint), pressed_border: .Some(p.accent_ink)
+        radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), color: .Some(if value == "" { p.faint } else { p.text }), font: ui.Font.sized(12.5, SANS)
+    })
+    let dots = if value == "" { "Click to type" } else { std.text.repeat("•", std.num.min(char_count(value), 40)) }
+    v.row("password", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, style: st }) { mut v => v.text_box("dots", dots, .Fill, .Hug, ink(mut v, if value == "" { p.faint } else { p.text }, 12.5)) }
+    v.on_input { move ev => password_reply(move ev, value) }
+    v.describe_label("Password")
+}
+
+priv fn password_reply(move ev: ui.InputEvent, value: str) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down { button, .. } if button is .Left => .Take
+        .Text { text } => { let s = value.clone(); s.push(text); .Send(.FormPassword(s)) }
+        .Key { key, .. } => match key {
+            .Space => { let s = value.clone(); s.push(" "); .Send(.FormPassword(s)) }
+            .Backspace => .Send(.FormPassword(if ev.mods.cmd { "" } else { value[..prev_char(value, value.len())].clone() }))
+            .Enter => .Send(.Connect { create: false })
+            .Char { ch } if ev.mods.cmd && ch == 'v' => .Send(.PastePassword)
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}

@@ -1,0 +1,254 @@
+/// Building the SQL behind the table view: pages, filters, and staged edits.
+namespace remon
+
+@derive(Copy, Eq, Show)
+pub enum FilterOp { Contains, Equals, NotEquals, Less, Greater, IsNull, NotNull }
+
+pub const FILTER_OPS: [FilterOp; 7] = [.Contains, .Equals, .NotEquals, .Less, .Greater, .IsNull, .NotNull]
+
+pub fn FilterOp.label(op: FilterOp) -> str {
+    match op {
+        .Contains => "contains"
+        .Equals => "="
+        .NotEquals => "≠"
+        .Less => "<"
+        .Greater => ">"
+        .IsNull => "is NULL"
+        .NotNull => "is not NULL"
+    }
+}
+
+pub fn FilterOp.takes_value(op: FilterOp) -> bool { !(op is .IsNull | .NotNull) }
+
+@derive(Eq, Show)
+pub enum Filter {
+    None
+    Column { name: str, op: FilterOp, value: str }
+    /// A WHERE condition the user wrote.
+    Sql(str)
+}
+
+@derive(Eq, Show)
+pub struct Sort { pub column: str, pub desc: bool = false }
+
+/// Which rows of a relation to load.
+@derive(Eq, Show)
+pub struct Page {
+    pub filter: Filter = .None
+    pub sort: Option<Sort> = .None
+    pub limit: u64 = 200
+    pub offset: u64 = 0
+}
+
+/// The name of the extra first column that carries SQLite's rowid.
+pub const ROWID_COLUMN: str = "__remon_rowid"
+
+priv fn placeholder(dialect: Dialect, n: u64) -> str {
+    match dialect { .Sqlite => "?$n", .Postgres => "$$$n" }
+}
+
+priv fn as_text(dialect: Dialect, col: str) -> str {
+    match dialect { .Sqlite => "CAST($col AS TEXT)", .Postgres => "$col::text" }
+}
+
+priv fn where_clause(dialect: Dialect, f: Filter, mut params: Vec<Cell>) -> str {
+    match f {
+        .None => ""
+        .Sql(text) => if text.trim() == "" { "" } else { "\nWHERE (\n$text\n)" }
+        .Column { name, op, value } => {
+            let col = quote_ident(name)
+            let p = placeholder(dialect, params.len() + 1)
+            if op.takes_value() {
+                params.push(Cell.of_text(if op is .Contains { "%${like_escape(value)}%" } else { value }))
+            }
+            let like = if dialect is .Postgres { "ILIKE" } else { "LIKE" }
+            // SQLite gives a bound value the affinity of a bare column, so numbers compare as numbers.
+            let cond = match op {
+                .Contains => "${as_text(dialect, col)} $like $p ESCAPE '\\'"
+                .Equals => "$col = $p"
+                .NotEquals => "$col <> $p"
+                .Less => "$col < $p"
+                .Greater => "$col > $p"
+                .IsNull => "$col IS NULL"
+                .NotNull => "$col IS NOT NULL"
+            }
+            "\nWHERE $cond"
+        }
+    }
+}
+
+/// The user's sort first, then the key, so that pages never overlap.
+priv fn order_clause(r: Relation, dialect: Dialect, sort: Option<Sort>) -> str {
+    let terms: Vec<str> = []
+    if sort is .Some(s) { terms.push("${quote_ident(s.column)} ${if s.desc { "DESC" } else { "ASC" }}") }
+    match r.row_key(dialect) {
+        .Columns(names) => for n in names {
+            if sort is .Some(s) && s.column == n { continue }
+            terms.push(quote_ident(n))
+        }
+        .Rowid(id) => terms.push(id.clone())
+        .None => ()
+    }
+    if terms.len() == 0 { "" } else { "\nORDER BY ${std.text.join(terms, ", ")}" }
+}
+
+pub fn page_request(r: Relation, dialect: Dialect, p: Page) -> Request {
+    let params: Vec<Cell> = []
+    let cond = where_clause(dialect, p.filter, mut params)
+    let extra = if r.row_key(dialect) is .Rowid(id) { "$id AS ${quote_ident(ROWID_COLUMN)}, " } else { "" }
+    let sql = "SELECT ${extra}t.* FROM ${r.sql_name()} AS t$cond${order_clause(r, dialect, p.sort)}\nLIMIT ${p.limit} OFFSET ${p.offset}"
+    Request { stmts: [Stmt { sql, params }], max_rows: p.limit }
+}
+
+pub fn count_request(r: Relation, dialect: Dialect, f: Filter) -> Request {
+    let params: Vec<Cell> = []
+    let cond = where_clause(dialect, f, mut params)
+    Request { stmts: [Stmt { sql: "SELECT count(*) FROM ${r.sql_name()} AS t$cond", params }] }
+}
+
+/// Every matching row, for export.
+pub fn export_request(r: Relation, dialect: Dialect, p: Page) -> Request {
+    let params: Vec<Cell> = []
+    let cond = where_clause(dialect, p.filter, mut params)
+    let sql = "SELECT t.* FROM ${r.sql_name()} AS t$cond${order_clause(r, dialect, p.sort)}"
+    Request { stmts: [Stmt { sql, params }], max_rows: EXPORT_ROWS }
+}
+
+pub const EXPORT_ROWS: u64 = 1_000_000
+
+// ---- Staged edits ----
+
+@derive(Eq, Show)
+pub struct Edit { pub row: u64, pub col: u64, pub value: Cell }
+
+/// Changes to the loaded page that have not been written yet. Rows and columns index the page.
+/// Inserted rows come after the page's own.
+@derive(Eq, Show)
+pub struct Staged {
+    pub edits: Vec<Edit> = []
+    pub deleted: Vec<u64> = []
+    pub inserted: u64 = 0
+}
+
+pub fn Staged.is_dirty(s: Staged) -> bool { s.edits.len() + s.deleted.len() + s.inserted > 0 }
+
+pub fn Staged.count(s: Staged, page_rows: u64) -> u64 {
+    let rows: Vec<u64> = s.deleted.clone()
+    for e in s.edits { if e.row < page_rows && !rows.contains(e.row) { rows.push(e.row) } }
+    rows.len() + s.inserted
+}
+
+pub fn Staged.value(s: Staged, row: u64, col: u64) -> Option<view Cell> {
+    for i in 0..s.edits.len() {
+        if s.edits[i].row == row && s.edits[i].col == col { return .Some(s.edits[i].value) }
+    }
+    .None
+}
+
+/// Stages `value`, or drops the edit when it puts the original back.
+pub fn Staged.set(mut s: Staged, row: u64, col: u64, value: Cell, original: Option<view Cell>) {
+    let keep: Vec<Edit> = []
+    for e in s.edits { if !(e.row == row && e.col == col) { keep.push(e.clone()) } }
+    let same = original is .Some(o) && o.text == value.text && (o.tag is .Null) == (value.tag is .Null)
+    if !same { keep.push(Edit { row, col, value: value.clone() }) }
+    s.edits = keep
+}
+
+/// Marks a row for deletion or takes the mark back. A row that was never written just goes.
+pub fn Staged.toggle_delete(mut s: Staged, row: u64, page_rows: u64) {
+    if row >= page_rows {
+        let keep: Vec<Edit> = []
+        for e in s.edits {
+            if e.row == row { continue }
+            let to = if e.row > row { e.row - 1 } else { e.row }
+            keep.push(Edit { row: to, col: e.col, value: e.value.clone() })
+        }
+        s.edits = keep
+        s.inserted -= 1
+        return
+    }
+    if s.deleted.contains(row) {
+        s.deleted = s.deleted.filter { x => x != row }
+    } else {
+        s.deleted.push(row)
+    }
+}
+
+priv fn is_int(s: str) -> bool {
+    let v: Option<i64> = try std.num.parse_i64(s)
+    v is .Some(_)
+}
+
+priv fn is_real(s: str) -> bool { (try std.num.parse_f64(s)) is .Ok(_) }
+
+/// `text` typed over `original`: a number stays a number where the column allows any type.
+pub fn typed_cell(text: str, original: Option<view Cell>) -> Cell {
+    let tag: Tag = if original is .Some(o) {
+        if o.tag is .Int && is_int(text) { .Int }
+        else if o.tag is .Real && is_real(text) { .Real }
+        else { .Text }
+    } else { .Text }
+    Cell { tag, text: text.clone() }
+}
+
+/// One transaction that writes every staged change. Each statement must change exactly one row.
+pub fn apply_request(r: Relation, dialect: Dialect, page: ResultSet, s: Staged) -> Option<Request> {
+    let key = r.row_key(dialect)
+    let names: Vec<str> = match key {
+        .Columns(n) => n.clone()
+        .Rowid(_) => [ROWID_COLUMN.clone()]
+        .None => return .None
+    }
+    let cols: Vec<u64> = []
+    for n in names {
+        let found: Option<u64> = .None
+        for c in 0..page.columns.len() { if page.columns[c] == n { found = .Some(c); break } }
+        let .Some(c) = found else { return .None }
+        cols.push(c)
+    }
+    let stmts: Vec<Stmt> = []
+    // Deletes first, so that a new row can reuse a deleted row's key.
+    for row in s.deleted {
+        let params: Vec<Cell> = []
+        let cond = key_condition(key, names, cols, dialect, page, row, mut params)
+        stmts.push(Stmt { sql: "DELETE FROM ${r.sql_name()} WHERE $cond", params, expect: .Some(1) })
+    }
+    for row in 0..page.rows {
+        if s.deleted.contains(row) { continue }
+        let params: Vec<Cell> = []
+        let sets: Vec<str> = []
+        for e in s.edits {
+            if e.row != row { continue }
+            params.push(e.value.clone())
+            sets.push("${quote_ident(page.columns[e.col])} = ${placeholder(dialect, params.len())}")
+        }
+        if sets.len() == 0 { continue }
+        let cond = key_condition(key, names, cols, dialect, page, row, mut params)
+        stmts.push(Stmt { sql: "UPDATE ${r.sql_name()} SET ${std.text.join(sets, ", ")} WHERE $cond", params, expect: .Some(1) })
+    }
+    for i in 0..s.inserted {
+        let params: Vec<Cell> = []
+        let into: Vec<str> = []
+        let vals: Vec<str> = []
+        for e in s.edits {
+            if e.row != page.rows + i { continue }
+            params.push(e.value.clone())
+            into.push(quote_ident(page.columns[e.col]))
+            vals.push(placeholder(dialect, params.len()))
+        }
+        let sql = if into.len() == 0 { "INSERT INTO ${r.sql_name()} DEFAULT VALUES" }
+            else { "INSERT INTO ${r.sql_name()} (${std.text.join(into, ", ")}) VALUES (${std.text.join(vals, ", ")})" }
+        stmts.push(Stmt { sql, params, expect: .Some(1) })
+    }
+    .Some(Request { stmts, atomic: true })
+}
+
+priv fn key_condition(key: RowKey, names: Vec<str>, cols: Vec<u64>, dialect: Dialect, page: ResultSet, row: u64, mut params: Vec<Cell>) -> str {
+    let terms: Vec<str> = []
+    for i in 0..names.len() {
+        if page.cell(row, cols[i]) is .Some(c) { params.push(c.to_owned()) }
+        let name = if key is .Rowid(id) { id.clone() } else { quote_ident(names[i]) }
+        terms.push("$name = ${placeholder(dialect, params.len())}")
+    }
+    std.text.join(terms, " AND ")
+}

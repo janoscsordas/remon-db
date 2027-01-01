@@ -1,0 +1,78 @@
+/// Renders one screen for looking at: `shots DB SCENE --headless-render out.png --frames 6`.
+namespace remon.shots
+
+priv fn go(mut a: remon.App, move m: remon.Msg) needs { remon.Native, std.sys.Fs, std.sys.Clock } {
+    let c = ui.Cmds.new<remon.Msg>()
+    remon.update(mut a, move m, mut c)
+    let left: u64 = 4000
+    while a.job is .Some(_) && left > 0 {
+        std.sys.Clock.sleep(std.time.millis(1))
+        remon.update(mut a, .Poll, mut c)
+        left -= 1
+    }
+}
+
+priv fn typed(mut a: remon.App, s: str) needs { remon.Native, std.sys.Fs, std.sys.Clock } {
+    go(mut a, .Edit { cmd: .Type(s.clone()), lines: 14, cols: 90 })
+}
+
+priv fn grid(mut a: remon.App, move cmd: remon.GridCmd) needs { remon.Native, std.sys.Fs, std.sys.Clock } {
+    go(mut a, .Grid { cmd, rows: 20, width: 900.0 })
+}
+
+priv fn table(a: remon.App, name: str) -> u64 {
+    for i in 0..a.schema.len() { if a.schema[i].name == name { return i } }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, remon.Native, std.sys.Host } {
+        let args = std.os.args()
+        let a = remon.App {}
+        a.start()
+        let scene_name = args[1].clone()
+        a.store.light = scene_name.ends_with("-light")
+        let name = scene_name.replace("-light", "")
+        if name == "postgres" { go(mut a, .Kind(.Postgres)); go(mut a, .FormPassword("secret")); a.form.error = "connection to server at \"localhost\" failed: Connection refused" }
+        else if name == "connect" { go(mut a, .Browse(remon.parent_dir(args[0]))) }
+        else {
+            a.form.fields = remon.Saved { kind: "sqlite", path: args[0].clone() }
+            go(mut a, .Connect { create: false })
+        }
+        if name == "table" || name == "edits" || name == "menu" || name == "structure" || name == "editing" || name == "long" {
+            go(mut a, .Expand(a.schema[table(a, "customers")].sql_name()))
+            go(mut a, .OpenTable(table(a, "customers")))
+        }
+        if name == "table" { go(mut a, .SortBy(3)); grid(mut a, .Select { row: 3, col: 1 }); go(mut a, .Inspector) }
+        if name == "edits" {
+            grid(mut a, .Select { row: 2, col: 3 }); grid(mut a, .Replace("Osaka")); go(mut a, .CellCommit { down: true })
+            go(mut a, .CellNull)
+            grid(mut a, .Select { row: 6, col: 1 }); go(mut a, .DeleteRow)
+            go(mut a, .AddRow { rows: 24 })
+        }
+        if name == "editing" { grid(mut a, .Select { row: 4, col: 2 }); grid(mut a, .Edit) }
+        if name == "long" { grid(mut a, .Select { row: 3, col: 6 }); grid(mut a, .Edit) }
+        if name == "preview" { go(mut a, .OpenTable(table(a, "orders"))) }
+        if name == "busy" { go(mut a, .NewQuery); typed(mut a, "select * from orders"); a.tabs[0].busy = true; a.polls = 65 }
+        if name == "menu" { go(mut a, .OpenMenu(.FilterOp)) }
+        if name == "structure" { go(mut a, .View(.Structure)) }
+        if name == "query" || name == "complete" || name == "error" || name == "export" {
+            go(mut a, .NewQuery)
+            typed(mut a, "-- Best customers this year\nSELECT c.name, c.city, count(*) AS orders, round(sum(o.total), 2) AS spent\nFROM customers c\nJOIN orders o ON o.customer_id = c.id\nWHERE o.status <> 'returned' AND o.total > 25\nGROUP BY c.id\nORDER BY spent DESC;")
+            if name != "complete" { go(mut a, .Run { all: true }) }
+            if name == "complete" { typed(mut a, "\nselect * from or"); typed(mut a, "d") }
+            if name == "error" { typed(mut a, "\nselect nme from customers"); go(mut a, .Run { all: false }) }
+            if name == "export" { go(mut a, .AskExport(.Csv)) }
+        }
+        let sh = ui.Window.open(1240.0, 780.0, "remon", .Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2 }
+        defer sh.close()
+        remon.load_fonts(mut sh)
+        let scene = ui.Scene.new<remon.Msg>(1240.0, 780.0)
+        sh.run_with(mut scene, mut a, 16, remon.draw) { mut a, move msg, move c =>
+            remon.update(mut a, move msg, mut c)
+            move c
+        }
+        0
+    }
+}

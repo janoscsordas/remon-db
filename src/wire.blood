@@ -1,0 +1,148 @@
+/// Requests to and results from the native driver. The format is described at the top of
+/// `native/remon_db.c`.
+namespace remon
+
+@derive(Copy, Eq, Show)
+pub enum Tag { Null, Int, Real, Text, Blob }
+
+/// One database value. Everything but the tag is text: numbers are printed by the database, and
+/// blobs are `\x` followed by hex.
+@derive(Eq, Show)
+pub struct Cell { pub tag: Tag, pub text: str }
+
+pub fn Cell.null() -> Cell { Cell { tag: .Null, text: "" } }
+pub fn Cell.of_text(s: str) -> Cell { Cell { tag: .Text, text: s.clone() } }
+pub fn Cell.of_int(n: u64) -> Cell { Cell { tag: .Int, text: "$n" } }
+
+/// The rows one statement returned, or how many it changed. Cells are stored row by row.
+@derive(Eq, Show)
+pub struct ResultSet {
+    pub columns: Vec<str> = []
+    pub cells: Vec<Cell> = []
+    pub rows: u64 = 0
+    pub has_rows: bool = false
+    pub truncated: bool = false
+    pub affected: i64 = 0
+}
+
+pub fn ResultSet.cell(r: ResultSet, row: u64, col: u64) -> Option<view Cell> {
+    if col >= r.columns.len() { return .None }
+    r.cells.get_view(row * r.columns.len() + col)
+}
+
+/// The text at `row`, `col`, or "" when it is NULL or missing.
+pub fn ResultSet.text(r: ResultSet, row: u64, col: u64) -> str {
+    if r.cell(row, col) is .Some(c) { c.text.clone() } else { "" }
+}
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub ok: bool = true
+    /// The connection is inside a transaction that nothing has committed yet.
+    pub in_tx: bool = false
+    pub error: str = ""
+    /// Byte offset of the error in the SQL that failed, when the database reports one.
+    pub error_at: Option<u64> = .None
+    pub micros: u64 = 0
+    pub sets: Vec<ResultSet> = []
+}
+
+/// One statement to run. `expect` fails the request unless exactly that many rows change.
+@derive(Eq, Show)
+pub struct Stmt {
+    pub sql: str
+    pub params: Vec<Cell> = []
+    pub expect: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Request {
+    pub stmts: Vec<Stmt>
+    pub max_rows: u64 = 100_000
+    /// Run everything in one transaction, or in a savepoint when one is already open.
+    pub atomic: bool = false
+}
+
+pub fn Request.sql(sql: str) -> Request { Request { stmts: [Stmt { sql: sql.clone() }] } }
+
+priv fn tag_byte(t: Tag) -> u8 {
+    match t { .Null => 0, .Int => 1, .Real => 2, .Text => 3, .Blob => 4 }
+}
+
+priv fn tag_of(b: u8) -> Tag {
+    match b { 1 => .Int, 2 => .Real, 3 => .Text, 4 => .Blob, _ => .Null }
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+pub fn Request.encode(r: Request) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(r.max_rows.to_u32())
+    out.push_u32_le(if r.atomic { 1 } else { 0 })
+    out.push_u32_le(r.stmts.len().to_u32())
+    for s in r.stmts {
+        put_str(mut out, s.sql)
+        out.push_u64_le(if s.expect is .Some(n) { n } else { std.u64.MAX })
+        out.push_u32_le(s.params.len().to_u32())
+        for p in s.params {
+            out.push_byte(tag_byte(p.tag))
+            put_str(mut out, p.text)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct Reader { at: u64, bad: bool }
+
+priv fn read_uint(b: [u8], mut r: Reader, n: u64) -> u64 {
+    if r.bad || b.len() - r.at < n { r.bad = true; return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = v | (b[r.at + i].to_u64() << (8 * i)) }
+    r.at += n
+    v
+}
+
+priv fn read_str(b: [u8], mut r: Reader) -> str {
+    let n = read_uint(b, mut r, 4)
+    if r.bad || b.len() - r.at < n { r.bad = true; return "" }
+    let from = r.at
+    r.at += n
+    std.text.from_utf8_slice(b[from..from + n]) ?? ""
+}
+
+priv const NO_OFFSET: u64 = std.u64.MAX
+
+pub fn Reply.decode(b: [u8]) -> Reply {
+    let r = Reader { at: 0, bad: false }
+    let out = Reply {}
+    out.ok = read_uint(b, mut r, 1) == 1
+    out.in_tx = read_uint(b, mut r, 1) == 1
+    let at = read_uint(b, mut r, 8)
+    out.error_at = if at == NO_OFFSET { .None } else { .Some(at) }
+    let error_off = read_uint(b, mut r, 4)
+    out.micros = read_uint(b, mut r, 8)
+    let n = read_uint(b, mut r, 4)
+    for _ in 0..n {
+        let set = ResultSet {}
+        // Never more than i64.MAX: the driver counts rows.
+        set.affected = read_uint(b, mut r, 8).to_i64()
+        set.has_rows = read_uint(b, mut r, 1) == 1
+        set.truncated = read_uint(b, mut r, 1) == 1
+        let ncols = read_uint(b, mut r, 4)
+        for _ in 0..ncols { set.columns.push(read_str(b, mut r)) }
+        set.rows = read_uint(b, mut r, 4)
+        for _ in 0..set.rows * ncols {
+            if r.bad { break }
+            let tag = tag_of(read_uint(b, mut r, 1).to_u8())
+            set.cells.push(Cell { tag, text: read_str(b, mut r) })
+        }
+        out.sets.push(move set)
+    }
+    r.at = error_off
+    out.error = read_str(b, mut r)
+    if r.bad { return Reply { ok: false, error: "The database driver returned a malformed result." } }
+    out
+}

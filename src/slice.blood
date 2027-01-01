@@ -1,0 +1,55 @@
+/// The cut lemon: remon's mark, and its busy indicator, whose segments fill one by one.
+namespace remon
+
+const SEGMENTS: u64 = 9
+/// Strokes along the curved edge of one segment.
+priv const FAN: u64 = 12
+priv const TURN: f32 = 6.2831855
+
+priv fn polar(mid: f32, r: f32, a: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(mid + r * std.f32.cos(a), mid + r * std.f32.sin(a)) }
+
+/// A slice `size` across, showing `filled` of its segments. `turn` rotates it, in radians.
+pub fn draw_slice(mut v: ui.View<Msg>, p: Palette, key: str, size: f32, filled: u64, turn: f32) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let mid = size / 2.0
+        // Rind, then pith: thick strokes on a circle draw smooth discs at any size.
+        let rind = size * 0.045
+        c.arc(ui.canvas.Pt.new(mid, mid), mid * 0.5 - rind * 0.5, 0.0, TURN, ui.canvas.StrokeStyle { width: mid - rind, ink: p.pith })
+        c.arc(ui.canvas.Pt.new(mid, mid), mid - rind, 0.0, TURN, ui.canvas.StrokeStyle { width: rind * 2.0, ink: p.accent })
+        let step = TURN / SEGMENTS.to_f32()
+        // Rounded joins come from stroking each wedge, so the shape stops short of its edge.
+        let edge = size * 0.035
+        let inner = size * 0.085
+        let outer = mid * 0.80 - edge * 0.5
+        for s in 0..SEGMENTS {
+            let a = turn + step * s.to_f32()
+            let st = ui.canvas.StrokeStyle { width: edge, ink: if s < filled { p.flesh } else { p.flesh_empty }, caps: 1 }
+            // The gap between segments is even along its length, so it is an offset, not an angle.
+            let gap = edge * 0.5 + size * 0.012
+            let lean = gap / outer
+            let from = a - step / 2.0 + lean
+            let to = a + step / 2.0 - lean
+            let tip = polar(mid, inner, a)
+            let prev = polar(mid, outer, from)
+            // Lines from the tip, close enough together to overlap, fill the wedge.
+            for k in 0..FAN {
+                c.line(tip, prev, st)
+                let next = polar(mid, outer, from + (to - from) * (k + 1).to_f32() / FAN.to_f32())
+                c.line(prev, next, st)
+                prev = next
+            }
+            c.line(prev, tip, st)
+        }
+    }
+}
+
+/// The small mark beside names.
+pub fn draw_mark(mut v: ui.View<Msg>, p: Palette, key: str, size: f32) { draw_slice(mut v, p, key, size, SEGMENTS, -1.5708) }
+
+/// The slice while the database works. `polls` is how often the app has asked for the result.
+pub fn draw_busy(mut v: ui.View<Msg>, p: Palette, key: str, size: f32, polls: u64) {
+    draw_slice(mut v, p, key, size, polls / 10 % (SEGMENTS + 1), -1.5708)
+}
+
+/// Quick queries finish before a busy sign could be read, so it waits a moment.
+pub fn is_slow(polls: u64) -> bool { polls > 24 }

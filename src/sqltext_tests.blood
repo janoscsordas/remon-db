@@ -1,0 +1,47 @@
+namespace remon
+
+fn at(s: str, i: u64) -> str { let (a, b) = statement_at(s, i); s[a..b].clone() }
+
+test "statement_at picks the statement under the caret" {
+    let s = "SELECT 1;\n\nSELECT ';' -- ; no\n FROM t;\nSELECT 3"
+    assert at(s, 0) == "SELECT 1"
+    assert at(s, 9) == "SELECT 1"
+    assert at(s, 14) == "SELECT ';' -- ; no\n FROM t"
+    assert at(s, s.len()) == "SELECT 3"
+    assert at("  ", 1) == ""
+}
+
+test "a trigger body is one statement" {
+    let s = "CREATE TRIGGER x AFTER INSERT ON t BEGIN UPDATE t SET a = CASE WHEN 1 THEN 2 END; DELETE FROM u; END; SELECT 1"
+    assert at(s, 50).ends_with("DELETE FROM u; END")
+    assert at(s, s.len()) == "SELECT 1"
+}
+
+test "dollar quotes hide semicolons, and $1 is not one" {
+    assert at(r"DO $$ BEGIN; END $$; SELECT 2", 3) == r"DO $$ BEGIN; END $$"
+    assert at(r"SELECT $1; SELECT 2", 2) == r"SELECT $1"
+}
+
+test "spans cover any text exactly" (seed: u64, mut random: std.Tape) {
+    let alphabet = "a1 '\"-/*;$.\n`é"
+    let s = ""
+    for _ in 0..random.pick(40) {
+        let i = alphabet.floor_char_boundary(random.pick(alphabet.len()))
+        s.push(std.text.join([alphabet[i..alphabet.floor_char_boundary(i + 1)].clone()], ""))
+        if i == 14 { s.push("é") }
+    }
+    let end: u64 = 0
+    for t in spans(s) {
+        assert t.from == end
+        assert t.to > t.from
+        end = t.to
+    }
+    assert end == s.len()
+    let (a, b) = statement_at(s, s.len())
+    assert a <= b && b <= s.len()
+}
+
+test "identifiers and patterns are quoted" {
+    assert quote_ident("a\"b") == "\"a\"\"b\""
+    assert like_escape("50%_\\") == "50\\%\\_\\\\"
+}

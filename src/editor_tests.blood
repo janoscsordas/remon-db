@@ -1,0 +1,59 @@
+namespace remon
+
+test "typing undoes as one step, and redo brings it back" {
+    let e = Editor.new("")
+    for s in ["a", "b", "c"] { e.insert(s) }
+    e.insert("\n")
+    e.insert("d")
+    e.undo()
+    assert e.text == "abc\n"
+    e.undo()
+    e.undo()
+    assert e.text == ""
+    e.redo()
+    assert e.text == "abc"
+}
+
+test "up and down keep the column across a short line" {
+    let e = Editor.new("select\nx\nfromage")
+    e.place(5, false)
+    e.go(.Down, false, 1)
+    assert e.caret == 8
+    e.go(.Down, false, 1)
+    assert e.line_col(e.caret) == (2, 5)
+}
+
+test "columns count characters, not bytes" {
+    let e = Editor.new("é = ü\n")
+    e.place(e.offset(0, 5), false)
+    assert e.caret == 7
+    e.delete(.Left)
+    assert e.text == "é = \n"
+}
+
+test "enter keeps the indentation, and a selection is replaced" {
+    let e = Editor.new("  a")
+    e.newline()
+    assert e.text == "  a\n  "
+    e.select_all()
+    e.insert("z")
+    assert e.text == "z"
+}
+
+test "random edits keep the caret on a character boundary" (seed: u64, mut random: std.Tape) {
+    let e = Editor.new("sélect 1\n\nfrom t")
+    let moves: Vec<Move> = [.Left, .Right, .Up, .Down, .WordLeft, .WordRight, .LineStart, .LineEnd, .PageUp, .PageDown, .DocStart, .DocEnd]
+    for _ in 0..random.pick(40) {
+        let m = moves[random.pick(moves.len())]
+        match random.pick(6) {
+            0 => e.insert("ü")
+            1 => e.newline()
+            2 => e.delete(m)
+            3 => e.undo()
+            4 => e.redo()
+            _ => e.go(m, random.pick(2) == 1, 3)
+        }
+        assert e.caret <= e.text.len() && e.text.is_char_boundary(e.caret)
+        assert e.anchor <= e.text.len() && e.text.is_char_boundary(e.anchor)
+    }
+}

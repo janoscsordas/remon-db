@@ -1,0 +1,166 @@
+/// Reading SQL as text: tokens for highlighting, statement boundaries and quoting. This never
+/// validates SQL; the database does that.
+namespace remon
+
+@derive(Copy, Eq, Show)
+pub enum Tok { Space, Word, Keyword, Quoted, String, Number, Comment, Punct }
+
+/// Bytes `from..to` of the text. Spans cover the text with no gaps.
+@derive(Copy, Eq, Show)
+pub struct Span { pub kind: Tok, pub from: u64, pub to: u64 }
+
+pub const KEYWORDS: str = " abort action add after all alter always analyze and any array as asc attach autoincrement before begin between both by cascade case cast check collate column commit concurrently conflict constraint create cross current current_date current_time current_timestamp cube database default deferrable deferred delete desc detach distinct do drop each else end escape except exclude exclusive exists explain extension fail false fetch filter first following for foreign from full function generated glob grant group grouping having if ignore ilike immediate in index indexed initially inner insert instead intersect interval into is isnull join key language last lateral leading left like limit local materialized natural no not nothing notnull null nulls of offset on only or order others outer over overriding partition plan pragma preceding primary procedure query raise range recursive references regexp reindex release rename replace restrict returning returns revoke right rollback row rows savepoint schema select sequence set similar some table tables temp temporary then ties to trailing transaction trigger true truncate unbounded union unique update using vacuum values view virtual when where window with without "
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s).clone() }
+
+/// The token's text in lower case.
+fn word_at(s: str, t: Span) -> str {
+    let raw = s[t.from..t.to].clone()
+    lower(raw)
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+pub fn is_keyword(word: str) -> bool {
+    if word.len() < 2 || word.len() > 20 { return false }
+    KEYWORDS.contains(" ${lower(word)} ")
+}
+
+/// The end of a quoted run opened at `i`, where a doubled quote stays inside it.
+priv fn quote_end(s: str, i: u64, q: u8) -> u64 {
+    let n = s.len()
+    let j = i + 1
+    while j < n {
+        if s.byte(j) == q {
+            if j + 1 < n && s.byte(j + 1) == q { j += 2; continue }
+            return j + 1
+        }
+        j += 1
+    }
+    n
+}
+
+/// The end of a `$tag$ ... $tag$` string opened at `i`, or `i` when this is not one.
+priv fn dollar_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let j = i + 1
+    if j < n && is_digit(s.byte(j)) { return i }
+    while j < n && is_word(s.byte(j)) { j += 1 }
+    if j >= n || s.byte(j) != '$' { return i }
+    let tag = s[i..j + 1].clone()
+    let close = s.find_from(tag, j + 1) ?? n
+    std.num.min(close + tag.len(), n)
+}
+
+priv fn next_token(s: str, i: u64) -> Span {
+    let n = s.len()
+    let b = s.byte(i)
+    let peek: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+    let j = i + 1
+    if is_space(b) {
+        while j < n && is_space(s.byte(j)) { j += 1 }
+        return Span { kind: .Space, from: i, to: j }
+    }
+    if b == '-' && peek == '-' {
+        while j < n && s.byte(j) != '\n' { j += 1 }
+        return Span { kind: .Comment, from: i, to: j }
+    }
+    if b == '/' && peek == '*' {
+        let end = s.find_from("*/", i + 2) ?? n
+        return Span { kind: .Comment, from: i, to: std.num.min(end + 2, n) }
+    }
+    if b == '\'' { return Span { kind: .String, from: i, to: quote_end(s, i, b) } }
+    if b == '"' || b == '`' { return Span { kind: .Quoted, from: i, to: quote_end(s, i, b) } }
+    if b == '$' {
+        let end = dollar_end(s, i)
+        if end > i { return Span { kind: .String, from: i, to: end } }
+    }
+    if is_digit(b) || (b == '.' && is_digit(peek)) {
+        while j < n && (is_word(s.byte(j)) || s.byte(j) == '.') { j += 1 }
+        return Span { kind: .Number, from: i, to: j }
+    }
+    if is_word(b) {
+        while j < n && is_word(s.byte(j)) { j += 1 }
+        let kind: Tok = if is_keyword(s[i..j]) { .Keyword } else { .Word }
+        return Span { kind, from: i, to: j }
+    }
+    Span { kind: .Punct, from: i, to: j }
+}
+
+pub fn spans(s: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let t = next_token(s, i)
+        out.push(t)
+        i = t.to
+    }
+    out
+}
+
+/// The statement around byte `at`, without its semicolon or surrounding blanks. Just after a
+/// semicolon the caret still belongs to the statement it ends. Empty when there is none.
+pub fn statement_at(s: str, at: u64) -> (u64, u64) {
+    let best: (u64, u64) = (0, 0)
+    let from: Option<u64> = .None
+    let last: u64 = 0
+    // Semicolons inside a trigger body do not end CREATE TRIGGER.
+    let words: u64 = 0
+    let create = false
+    let trigger = false
+    let depth: u64 = 0
+    for t in spans(s) {
+        if t.kind is .Space | .Comment { continue }
+        let semi = t.kind is .Punct && s.byte(t.from) == ';'
+        if semi && depth == 0 {
+            if from is .Some(f) {
+                best = (f, last)
+                if at <= t.to { return best }
+            }
+            from = .None
+            words = 0
+            create = false
+            trigger = false
+            continue
+        }
+        if from is .None {
+            if t.from > at && best.1 > 0 && !s[best.1..at].contains("\n") { return best }
+            from = .Some(t.from)
+        }
+        last = t.to
+        if t.kind is .Keyword {
+            let w = word_at(s, t)
+            if words == 0 && w == "create" { create = true }
+            if create && words < 4 && w == "trigger" { trigger = true }
+            if trigger && (w == "begin" || w == "case") { depth += 1 }
+            if trigger && w == "end" && depth > 0 { depth -= 1 }
+        }
+        words += 1
+    }
+    if from is .Some(f) { (f, last) } else { best }
+}
+
+/// `"name"`, for either database.
+pub fn quote_ident(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+pub fn quote_text(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+/// Escapes `%`, `_` and `\` for LIKE ... ESCAPE '\'.
+pub fn like_escape(s: str) -> str { s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") }
+
+/// What a statement may have changed: whether running `s` means the schema should be reloaded.
+pub fn changes_schema(s: str) -> bool {
+    for t in spans(s) {
+        if t.kind is .Keyword {
+            let w = word_at(s, t)
+            if w == "create" || w == "drop" || w == "alter" || w == "rollback" { return true }
+        }
+    }
+    false
+}
